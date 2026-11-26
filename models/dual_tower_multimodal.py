@@ -472,116 +472,184 @@ class BaseDualTowerModel(LightningModule, ABC):
         if (batch_idx + 1) % accum == 0 or (batch_idx + 1) == getattr(self, "_steps_per_epoch", 0):
             self.update_ema()
 
-    def pack_checkpoint(self, epoch: int, metric: float, save_optimizer: bool, train_config: dict):
-        """区分仅保存 LoRA 可训参数 / 全量模型"""
-        is_lora = self.model_cfg.use_lora
-        if is_lora:
-            trainable_names = {name for name, p in self.model.named_parameters() if p.requires_grad}
+    def _pack_model_and_loss(self) -> Dict[str, torch.Tensor]:
+        if self.model_cfg.use_lora:
+            trainable = {n for n, p in self.model.named_parameters() if p.requires_grad}
             sd = {
-                k.replace("_orig_mod.", ""): v.cpu()
+                k.replace("_orig_mod.", ""): v.cpu().contiguous()
                 for k, v in self.model.state_dict().items()
-                if k.replace("_orig_mod.", "") in trainable_names
+                if k.replace("_orig_mod.", "") in trainable
             }
         else:
-            sd = {k.replace("_orig_mod.", ""): v.cpu() for k, v in self.model.state_dict().items()}
+            sd = {k.replace("_orig_mod.", ""): v.cpu().contiguous() for k, v in self.model.state_dict().items()}
 
-        sd.update({f"loss_fn.{k}": v.cpu() for k, v in self.loss_fn.state_dict().items()})
+        sd.update({f"loss_fn.{k}": v.cpu().contiguous() for k, v in self.loss_fn.state_dict().items()})
+        return sd
 
+    def _pack_ema(self) -> Dict[str, torch.Tensor]:
+        if self.ema_shadow is None:
+            return {}
+        return {f"ema.{k}": v.cpu().contiguous() for k, v in self.ema_shadow.items()}
+
+    def _pack_optimizer(self) -> Tuple[Dict[str, torch.Tensor], Dict[str, str]]:
+        if self._optimizer is None:
+            return {}, {}
+        tensors, meta = {}, {}
+        opt_sd = self._optimizer.state_dict()
+        for pid, state_dict in opt_sd.get("state", {}).items():
+            for k, v in state_dict.items():
+                if isinstance(v, torch.Tensor):
+                    tensors[f"optimizer.state.{pid}.{k}"] = v.cpu().contiguous()
+                else:
+                    meta[f"optimizer.scalar.{pid}.{k}"] = json.dumps(v)
+
+        pgs = [{k: v for k, v in pg.items() if k != "params"} for pg in opt_sd.get("param_groups", [])]
+        tensors["optimizer.param_groups"] = _list_to_tensor(pgs)
+        return tensors, meta
+
+    def _pack_scheduler(self) -> Tuple[Dict[str, torch.Tensor], Dict[str, str]]:
+        if self._scheduler is None:
+            return {}, {}
+        tensors, meta = {}, {}
+        for k, v in self._scheduler.state_dict().items():
+            if isinstance(v, torch.Tensor):
+                tensors[f"scheduler.{k}"] = v.cpu().contiguous()
+            else:
+                meta[f"scheduler.{k}"] = json.dumps(v)
+        return tensors, meta
+
+    def pack_checkpoint(
+        self,
+        epoch: int,
+        metric: float,
+        save_optimizer: bool,
+        train_config: dict,
+        best_metric: Optional[float] = None,
+        best_epoch: int = -1,
+    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, str]]:
+        sd = self._pack_model_and_loss()
         meta = {
-            "model": "dual_tower", "arch": self.arch, "epoch": str(epoch),
-            "save_metric": str(float(metric)), "time": dt.datetime.now().isoformat(),
-            "use_lora": str(is_lora),
+            "model": "dual_tower",
+            "arch": self.arch,
+            "epoch": str(epoch),
+            "save_metric": str(float(metric)),
+            "best_metric": str(float(best_metric if best_metric is not None else metric)),
+            "best_epoch": str(best_epoch),
+            "time": dt.datetime.now().isoformat(),
+            "use_lora": str(self.model_cfg.use_lora),
             "max_text_length": str(self.max_text_length),
             "optimizer": "present" if save_optimizer else "none",
             "scheduler": "present" if save_optimizer else "none",
             "train_config": json.dumps(train_config, ensure_ascii=False),
         }
+        if not save_optimizer:
+            return sd, meta
 
-        if not save_optimizer or self._optimizer is None: return sd, meta
-
-        opt_sd = self._optimizer.state_dict()
-        for k, v in opt_sd.get("state", {}).items():
-            sd.update({f"optimizer.state.{k}.{sk}": sv.cpu().contiguous() for sk, sv in v.items() if isinstance(sv, torch.Tensor)})
-
-        pgs = [{k: v for k, v in pg.items() if k != "params"} for pg in opt_sd.get("param_groups", [])]
-        sd["optimizer.param_groups"] = _list_to_tensor(pgs)
-
-        if self._scheduler is not None:
-            for k, v in self._scheduler.state_dict().items():
-                if isinstance(v, torch.Tensor): sd[f"scheduler.{k}"] = v.cpu().contiguous()
-                else: meta[f"scheduler.{k}"] = json.dumps(v)
+        sd.update(self._pack_ema())
+        for pack_fn in (self._pack_optimizer, self._pack_scheduler):
+            t_dict, m_dict = pack_fn()
+            sd.update(t_dict)
+            meta.update(m_dict)
         return sd, meta
 
-    def save_safetensors(self, path: str, epoch: int, metric: float, save_optimizer: bool, train_config: dict):
-        tensors, meta = self.pack_checkpoint(epoch, metric, save_optimizer, train_config)
+    def save_safetensors(
+        self,
+        path: str,
+        epoch: int,
+        metric: float,
+        save_optimizer: bool,
+        train_config: dict,
+        best_metric: Optional[float] = None,
+        best_epoch: int = -1,
+    ):
+        tensors, meta = self.pack_checkpoint(epoch, metric, save_optimizer, train_config, best_metric, best_epoch)
         st.save_file(tensors, path, metadata=meta)
 
-    def load_safetensors(self, path: str, load_opt: bool = True):
+    @staticmethod
+    def _align_shape(src: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        if src.numel() == target.numel() and src.shape != target.shape:
+            return src.view_as(target)
+        return src
+
+    def _unpack_model_and_loss(self, f, keys: List[str]):
+        model_state = self.model.state_dict()
+        skip_prefixes = ("optimizer.", "scheduler.", "loss_fn.", "ema.")
+        clean_sd = {
+            k: self._align_shape(f.get_tensor(k), model_state[k]) if k in model_state else f.get_tensor(k)
+            for k in keys if not k.startswith(skip_prefixes)
+        }
+        self.model.load_state_dict(clean_sd, strict=False)
+
+        loss_state = self.loss_fn.state_dict()
+        loss_sd = {}
+        for k in keys:
+            raw_k = k[8:] if k.startswith("loss_fn.") else (k if k in ("logit_scale", "logit_bias") else None)
+            if not raw_k:
+                continue
+            for sk, target_p in loss_state.items():
+                if sk == raw_k or sk.endswith(f".{raw_k}"):
+                    loss_sd[sk] = self._align_shape(f.get_tensor(k), target_p)
+        if loss_sd:
+            self.loss_fn.load_state_dict(loss_sd, strict=False)
+        if hasattr(self.loss_fn, "sync_from_model_params"):
+            self.loss_fn.sync_from_model_params(self.model)
+
+    def _unpack_ema(self, f, keys: List[str]):
+        if self.ema_shadow is None:
+            return
+        ema_keys = [k for k in keys if k.startswith("ema.")]
+        if ema_keys:
+            for k in ema_keys:
+                name = k[4:]
+                if name in self.ema_shadow:
+                    self.ema_shadow[name].copy_(f.get_tensor(k).to(self.ema_shadow[name].device))
+            return
+        # 若权重无独立 ema 字段（如加载 best 或预训练模型），直接对齐当前主干参数
+        for name, p in self.named_parameters():
+            if name in self.ema_shadow:
+                self.ema_shadow[name].copy_(p.detach().to(self.ema_shadow[name].device))
+
+    def _unpack_optimizer(self, f, keys: List[str], meta: Dict[str, str]):
+        if self._optimizer is None:
+            return
+        state = {}
+        for k in (k for k in keys if k.startswith("optimizer.state.")):
+            pid, sk = k[16:].split(".", 1)
+            state.setdefault(int(pid), {})[sk] = f.get_tensor(k)
+        for mk, mv in (item for item in meta.items() if item[0].startswith("optimizer.scalar.")):
+            pid, sk = mk[17:].split(".", 1)
+            state.setdefault(int(pid), {})[sk] = json.loads(mv)
+
+        if not state:
+            return
+        cur_pgs = self._optimizer.state_dict()["param_groups"]
+        if "optimizer.param_groups" in keys:
+            saved_pgs = pickle.loads(bytes(f.get_tensor("optimizer.param_groups").numpy()))
+            for cur_pg, saved_pg in zip(cur_pgs, saved_pgs):
+                cur_pg.update({k: v for k, v in saved_pg.items() if k != "params"})
+
+        self._optimizer.load_state_dict({"state": state, "param_groups": cur_pgs})
+        for p, st_dict in self._optimizer.state.items():
+            for k, v in st_dict.items():
+                if isinstance(v, torch.Tensor) and v.device != p.device:
+                    st_dict[k] = v.to(p.device)
+
+    def _unpack_scheduler(self, f, keys: List[str], meta: Dict[str, str]):
+        if self._scheduler is None:
+            return
+        sched_sd = {k[10:]: f.get_tensor(k) for k in keys if k.startswith("scheduler.")}
+        sched_sd.update({mk[10:]: json.loads(mv) for mk, mv in meta.items() if mk.startswith("scheduler.")})
+        if sched_sd:
+            self._scheduler.load_state_dict(sched_sd)
+
+    def load_safetensors(self, path: str, load_opt: bool = True) -> Dict[str, str]:
         with st.safe_open(path, framework="pt") as f:
-            meta, keys = f.metadata() or {}, f.keys()
-            # self.model.load_state_dict({k: f.get_tensor(k) for k in keys if not k.startswith(("optimizer.", "scheduler.", "loss_fn."))}, strict=False)
-            # self.loss_fn.load_state_dict({k[8:]: f.get_tensor(k) for k in keys if k.startswith("loss_fn.")}, strict=False)
-
-            model_state = self.model.state_dict()
-            clean_sd = {}
-            for k in keys:
-                if k.startswith(("optimizer.", "scheduler.", "loss_fn.")):
-                    continue
-                tensor = f.get_tensor(k)
-                if k in model_state:
-                    target_param = model_state[k]
-                    # 拦截 [] 与 [1] 的单元素尺寸不匹配
-                    if tensor.numel() == target_param.numel() and tensor.shape != target_param.shape:
-                        tensor = tensor.view_as(target_param)
-                clean_sd[k] = tensor
-
-            self.model.load_state_dict(clean_sd, strict=False)
-
-            loss_state = self.loss_fn.state_dict()
-            loss_sd = {}
-            for k in keys:
-                target_k = None
-                # 兼容训练检查点 (带前缀) 与 合并后权重 (裸键名)
-                if k.startswith("loss_fn."):
-                    target_k = k[8:]
-                elif k in ("logit_scale", "logit_bias"):
-                    target_k = k
-
-                if target_k is not None:
-                    # 在 loss_state 中查找匹配项 (支持直接匹配 logit_scale 或前缀嵌套的 global_loss.logit_scale)
-                    for state_k in loss_state.keys():
-                        if state_k == target_k or state_k.endswith(f".{target_k}"):
-                            tensor = f.get_tensor(k)
-                            target_param = loss_state[state_k]
-                            if tensor.numel() == target_param.numel() and tensor.shape != target_param.shape:
-                                tensor = tensor.view_as(target_param)
-                            loss_sd[state_k] = tensor
-
-            if loss_sd:
-                self.loss_fn.load_state_dict(loss_sd, strict=False)
-
-            # 若 checkpoint 内无独立 loss 标量，被动同步主干参数
-            if hasattr(self.loss_fn, "sync_from_model_params"):
-                self.loss_fn.sync_from_model_params(self.model)
-
-            if not (load_opt and self._optimizer):
-                return meta
-            state = {}
-            for k in (k for k in keys if k.startswith("optimizer.state.")):
-                pid_str, sk = k[16:].split(".", 1)
-                state.setdefault(int(pid_str), {})[sk] = f.get_tensor(k)
-
-            cur_pgs = self._optimizer.state_dict()["param_groups"]
-            if "optimizer.param_groups" in keys:
-                try:
-                    saved_pgs = pickle.loads(bytes(f.get_tensor("optimizer.param_groups").numpy()))
-                    for cur_pg, saved_pg in zip(cur_pgs, saved_pgs): cur_pg.update(saved_pg)
-                except Exception as e: _log.warning(f"[load_safetensors] param_groups 恢复失败: {e}")
-
-            if state: self._optimizer.load_state_dict({"state": state, "param_groups": cur_pgs})
-            if self._scheduler:
-                try: self._scheduler.load_state_dict({k[10:]: f.get_tensor(k) for k in keys if k.startswith("scheduler.")})
-                except Exception as e: _log.warning(f"[load_safetensors] scheduler 恢复失败: {e}")
+            meta, keys = f.metadata() or {}, list(f.keys())
+            self._unpack_model_and_loss(f, keys)
+            self._unpack_ema(f, keys)
+            if load_opt:
+                self._unpack_optimizer(f, keys, meta)
+                self._unpack_scheduler(f, keys, meta)
         return meta
 
 

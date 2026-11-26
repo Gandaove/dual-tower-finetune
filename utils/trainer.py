@@ -42,6 +42,18 @@ class Trainer:
         self.metrics_csv = None
         self.trainer: Optional[pl.Trainer] = None
 
+    def _init_checkpoint_meta(self):
+        t_cfg = self.cfg.train
+        if not (t_cfg.ckpt_path and Path(t_cfg.ckpt_path).is_file()):
+            return
+        _log.info(f"[Trainer] 载入模型权重: {t_cfg.ckpt_path}")
+        meta = self.model.load_safetensors(t_cfg.ckpt_path, load_opt=False)
+        if not t_cfg.resume:
+            return
+        self.start_epoch = int(meta.get("epoch", -1)) + 1
+        self.best_metric = float(meta.get("best_metric", meta.get("save_metric", self.best_metric)))
+        self.best_epoch = int(meta.get("best_epoch", self.start_epoch - 1))
+
     def setup(self):
         cfg = self.cfg
         if self.trainer is None or self.trainer.is_global_zero:
@@ -60,15 +72,7 @@ class Trainer:
         self.model._steps_per_epoch = self.steps_per_epoch
         self.model.loss_fn.set_positive_alias(self.dm.taxonomy.pos_cnames)
 
-        if cfg.train.ckpt_path and Path(cfg.train.ckpt_path).is_file():
-            _log.info(f"[Trainer] 读取预训练/断点权重: {cfg.train.ckpt_path}")
-            meta = self.model.load_safetensors(cfg.train.ckpt_path, load_opt=False)
-            if cfg.train.resume:
-                self.start_epoch = int(meta.get("epoch", 0)) + 1
-                try:
-                    self.best_metric = float(meta.get("save_metric", self.best_metric))
-                except Exception:
-                    pass
+        self._init_checkpoint_meta()
 
         # CSV 记录字段 (覆盖 regular 与 ema 双轨指标)
         ks = cfg.model.eval.retrieval_topk or [1]

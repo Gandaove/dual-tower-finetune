@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dual-tower-model-finetune"
+version = "1.0.0"
+description = "Dual-tower multimodal contrastive fine-tuning, evaluation, diagnostics, and TensorRT deployment framework."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "torchvision",
+    "pytorch-lightning",
+    "transformers",
+    "peft",
+    "safetensors",
+    "albumentations",
+    "opencv-python-headless",
+    "pillow",
+    "numpy",
+    "pandas",
+    "pyyaml",
+    "scikit-learn",
+    "matplotlib",
+    "tqdm",
+    "loguru",
+    "lmdb",
+    "tensorboard",
+    "orjson",
+    "openpyxl",
+]
+
+[project.optional-dependencies]
+qlora = [
+    "bitsandbytes",
+]
+onnx = [
+    "onnx",
+    "onnxscript",
+    "onnxruntime",
+]
+onnx-gpu = [
+    "onnx",
+    "onnxscript",
+    "onnxruntime-gpu",
+]
+deploy = [
+    "onnx",
+    "onnxscript",
+    "onnxruntime-gpu",
+    "tensorrt",
+    "polygraphy",
+    "nvidia-modelopt",
+]
+
+[tool.setuptools]
+packages = ["dual_tower_model_finetune"]
+py-modules = []
