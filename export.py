@@ -9,7 +9,6 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
-import safetensors
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -24,7 +23,16 @@ from polygraphy.backend.trt import (
 
 from dataset.augment import DualTowerTransforms
 from models.dual_tower_multimodal import build_dual_tower_model
-from utils.config import Config, DataConfig, ModelConfig, TrainConfig, TaxonomyClasses
+from utils.config import (
+    Config,
+    DataConfig,
+    ModelConfig,
+    TrainConfig,
+    TaxonomyClasses,
+    assert_no_peft_model,
+    load_checkpoint_configs,
+    verify_merged_checkpoint,
+)
 from utils.logger import get_logger
 
 _log = get_logger("export")
@@ -451,57 +459,20 @@ class DualTowerExporter:
                 )
 
         self.ckpt_dir = self.ckpt_path.parent
-        self.model_cfg, self.data_cfg = self._load_configs()
+        self.model_cfg, self.data_cfg = load_checkpoint_configs(self.ckpt_path)
         self.img_size = self.data_cfg.augment.resize.size
         self.max_text_length = self.model_cfg.max_text_length
         self.transforms = DualTowerTransforms(self.data_cfg)
 
-    def _load_configs(self) -> Tuple[ModelConfig, DataConfig]:
-        model_json = self.ckpt_dir / "set_model_config.json"
-        data_json = self.ckpt_dir / "set_data_config.json"
-        if not (model_json.is_file() and data_json.is_file()):
-            raise FileNotFoundError(f"配置快照缺失: {model_json} 或 {data_json}")
-
-        with open(model_json, "r", encoding="utf-8") as f:
-            m_cfg = ModelConfig.from_dict(json.load(f))
-        with open(data_json, "r", encoding="utf-8") as f:
-            d_cfg = DataConfig.from_dict(json.load(f))
-        return m_cfg, d_cfg
-
-    def _verify_no_lora_weights(self) -> None:
-        """严格校验权重文件，禁止未合并的 LoRA 检查点进入导出管线。"""
-        if "-lora" in self.ckpt_path.name.lower():
-            raise RuntimeError(
-                f"检测到输入权重 '{self.ckpt_path.name}' 包含 '-lora' 后缀，属于未合并的 LoRA 增量检查点。"
-                "导出流程仅支持完整合并后的全量权重，请先调用 models/merger.py 完成融合后再执行导出。"
-            )
-
-        with safetensors.safe_open(str(self.ckpt_path), framework="pt") as f:
-            meta = f.metadata() or {}
-            if str(meta.get("use_lora", "")).lower() == "true":
-                raise RuntimeError(
-                    f"权重文件 '{self.ckpt_path.name}' 元数据标记 use_lora=True。"
-                    "导出仅支持合并后的完整权重，请先调用 models/merger.py 完成融合后再执行导出。"
-                )
-            if any("lora_" in k for k in f.keys()):
-                raise RuntimeError(
-                    f"权重文件 '{self.ckpt_path.name}' 内部检测到 'lora_' 增量参数键。"
-                    "导出仅支持合并后的完整权重，请先调用 models/merger.py 完成融合后再执行导出。"
-                )
-
     def _load_model(self) -> nn.Module:
-        import peft
-
-        self._verify_no_lora_weights()
+        verify_merged_checkpoint(self.ckpt_path)
         self.model_cfg.use_lora = False                 # 确保构造底层模型时不注入任何 PEFT 包装
         cfg = Config(model=self.model_cfg, data=self.data_cfg, train=TrainConfig(freeze_mode="both"))
         model = build_dual_tower_model(cfg, transform=self.transforms)
         _log.info(f"[Model] 载入全量权重: {self.ckpt_path.name}")
         model.load_safetensors(str(self.ckpt_path), load_opt=False)
 
-        for mod in model.modules():
-            if isinstance(mod, peft.PeftModel):
-                raise RuntimeError("模型中存在未解耦的 PeftModel 实例，请检查权重完整性。")
+        assert_no_peft_model(model)
 
         ModelPatcherRegistry.patch(self.model_cfg.arch, model, img_size=self.img_size)
         model.eval()
@@ -575,14 +546,12 @@ class DualTowerExporter:
 
         sample_texts: List[str] = []
         if csv_path.is_file():
-            df = pd.read_csv(csv_path)
+            anchors_path = Path(self.data_cfg.anchors_yaml) if self.data_cfg.anchors_yaml else None
+            if anchors_path and not anchors_path.is_absolute() and not anchors_path.is_file():
+                anchors_path = Path(self.data_cfg.root) / anchors_path
+            taxonomy = TaxonomyClasses.from_csv(csv_path, anchors_yaml=anchors_path)
             tmpl = self.model_cfg.eval.prompt_template or "{}"
-            if "pest_latin_name" in df.columns:
-                sample_texts = [
-                    tmpl.format(str(r["pest_latin_name"]).strip())
-                    for _, r in df.iterrows()
-                    if str(r["pest_latin_name"]).strip().lower() != "nan"
-                ]
+            sample_texts = taxonomy.format_prompts(tmpl)
 
         if not sample_texts:
             sample_texts = ["a photo of target object."] * self.calib_num
@@ -601,7 +570,14 @@ class DualTowerExporter:
 
     def _extract_loss_scalars(self, model: nn.Module) -> Tuple[float, Optional[float], str]:
         loss_cfg = self.model_cfg.loss
-        loss_name = loss_cfg.name if loss_cfg.name != "auto" else ("tipsv2" if self.model_cfg.arch == "tipsv2" else "siglip")
+        loss_name = loss_cfg.name
+        if loss_name == "auto":
+            if self.model_cfg.arch == "tipsv2":
+                loss_name = "tipsv2"
+            elif self.model_cfg.arch == "bioclip2":
+                loss_name = "infonce"
+            else:
+                loss_name = "siglip"
         act_type = "softmax" if (loss_name == "infonce" or (loss_name == "tipsv2" and loss_cfg.tips_global == "infonce")) else "sigmoid"
 
         loss_mod = getattr(model, "loss_fn", None)

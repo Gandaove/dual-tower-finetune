@@ -17,7 +17,15 @@ from PIL import Image
 
 from dataset.augment import DualTowerTransforms
 from models.dual_tower_multimodal import build_dual_tower_model
-from utils.config import Config, DataConfig, ModelConfig, TrainConfig
+from utils.config import (
+    Config,
+    DataConfig,
+    ModelConfig,
+    TaxonomyClasses,
+    TrainConfig,
+    load_checkpoint_configs,
+    resolve_device,
+)
 from utils.logger import get_logger, progress
 
 _log = get_logger("infer")
@@ -69,9 +77,9 @@ class ZeroShotImageClassifier:
             raise FileNotFoundError(f"权重文件不存在: {self.ckpt_path}")
 
         self.ckpt_dir = self.ckpt_path.parent
-        self.model_cfg, self.data_cfg = self._load_configs()
+        self.model_cfg, self.data_cfg = load_checkpoint_configs(self.ckpt_path)
         self._check_lora_checkpoint()
-        self.device = self._resolve_device(device)
+        self.device = resolve_device(device)
 
         cfg = Config(model=self.model_cfg, data=self.data_cfg, train=TrainConfig())
         self.transforms = DualTowerTransforms(self.data_cfg)
@@ -92,21 +100,6 @@ class ZeroShotImageClassifier:
         self.cand_texts: List[str] = []
         self.txt_prototypes: Optional[torch.Tensor] = None
 
-    def _load_configs(self) -> Tuple[ModelConfig, DataConfig]:
-        model_json = self.ckpt_dir / "set_model_config.json"
-        data_json = self.ckpt_dir / "set_data_config.json"
-
-        if not model_json.is_file():
-            raise FileNotFoundError(f"未在权重同级目录下找到模型配置: {model_json}")
-        if not data_json.is_file():
-            raise FileNotFoundError(f"未在权重同级目录下找到数据配置: {data_json}")
-
-        with open(model_json, "r", encoding="utf-8") as f:
-            m_cfg = ModelConfig.from_dict(json.load(f))
-        with open(data_json, "r", encoding="utf-8") as f:
-            d_cfg = DataConfig.from_dict(json.load(f))
-        return m_cfg, d_cfg
-
     def _check_lora_checkpoint(self):
         """扫描检查点元数据与键名，检测未合并的 LoRA 结构。"""
         with safetensors.safe_open(str(self.ckpt_path), framework="pt") as f:
@@ -122,15 +115,6 @@ class ZeroShotImageClassifier:
                     f"[Check] 警告: 权重 '{self.ckpt_path.name}' 仍为未合并的 LoRA 增量形态！"
                     "推理正在携带动态 LoRA 结构运行。如需最高吞吐部署，请先调用 merger.py 进行融合导出。"
                 )
-
-    @staticmethod
-    def _resolve_device(device_str: str) -> torch.device:
-        if device_str == "-1" or not torch.cuda.is_available():
-            return torch.device("cpu")
-        if device_str == "auto":
-            return torch.device("cuda:0")
-        target = device_str.split(",")[0].strip()
-        return torch.device(f"cuda:{target}")
 
     @staticmethod
     def _resolve_dtype(dtype_str: str) -> torch.dtype:
@@ -165,23 +149,14 @@ class ZeroShotImageClassifier:
             if not csv_path.is_file():
                 raise FileNotFoundError(f"未找到物种映射表 class_map_csv: {csv_path}")
 
-            df = pd.read_csv(csv_path)
-            required_cols = {"alias", "pest_latin_name"}
-            if not required_cols.issubset(df.columns):
-                raise ValueError(f"class_map_csv 缺失必要列: {required_cols}")
+            anchors_path = Path(self.data_cfg.anchors_yaml) if self.data_cfg.anchors_yaml else None
+            if anchors_path and not anchors_path.is_absolute() and not anchors_path.is_file():
+                anchors_path = Path(self.data_cfg.root) / anchors_path
 
-            cnames, latins = [], []
-            for idx, row in df.iterrows():
-                cname = str(row["alias"]).strip()
-                latin = str(row["pest_latin_name"]).strip()
-                if not cname or not latin or cname.lower() == "nan" or latin.lower() == "nan":
-                    raise ValueError(f"class_map_csv 第 {idx + 2} 行存在空值或非法 'nan': cname='{cname}', latin='{latin}'")
-                cnames.append(cname)
-                latins.append(latin)
-
+            taxonomy = TaxonomyClasses.from_csv(csv_path, anchors_yaml=anchors_path)
             tmpl = self.model_cfg.eval.prompt_template or "{}"
-            self.cand_classes = cnames
-            self.cand_texts = [tmpl.format(latin) for latin in latins]
+            self.cand_classes = taxonomy.cnames
+            self.cand_texts = taxonomy.format_prompts(tmpl)
             _log.info(f"[Setup] 默认加载 class_map_csv 闭集类别: 共 {len(self.cand_classes)} 类")
 
         # 批量抽取文本特征原型

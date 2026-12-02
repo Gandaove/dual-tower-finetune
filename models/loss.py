@@ -70,8 +70,8 @@ class SiglipSigmoidLoss(nn.Module):
         image_emb = F.normalize(image_emb.float(), dim=-1)
         text_emb = F.normalize(text_emb.float(), dim=-1)
 
-        # 约束 scale 范围，避免梯度爆炸
-        scale = torch.clamp(self.logit_scale, max=self.max_scale).exp()
+        # 约束 scale 范围，避免梯度爆炸或下溢归零
+        scale = torch.clamp(self.logit_scale, min=math.log(1e-3), max=self.max_scale).exp()
         logits = scale * (image_emb @ text_emb.t()) + self.logit_bias  # [B, B]
 
         b = logits.size(0)
@@ -122,6 +122,8 @@ class InfoNCELoss(nn.Module):
     ):
         super().__init__()
         self.learnable = learnable_logit
+        self.cfg_scale = init_scale
+        self.pos_set = None
         default_log_scale = math.log(10.0)
         if isinstance(init_scale, (int, float)):
             default_log_scale = math.log(float(init_scale))
@@ -140,7 +142,7 @@ class InfoNCELoss(nn.Module):
     def sync_from_model_params(self, model: nn.Module):
         '''从权重同步logit_scale'''
         with torch.no_grad():
-            if str(self.logit_scale).lower() in ("auto", "none"):
+            if str(self.cfg_scale).lower() in ("auto", "none"):
                 if hasattr(model, "logit_scale") and isinstance(model.logit_scale, (nn.Parameter, torch.Tensor)):
                     self.logit_scale.fill_(model.logit_scale.detach().cpu().item())
 
@@ -148,7 +150,7 @@ class InfoNCELoss(nn.Module):
         image_emb = F.normalize(image_emb.float(), dim=-1)
         text_emb = F.normalize(text_emb.float(), dim=-1)
 
-        scale = torch.clamp(self.logit_scale, max=self.max_scale).exp()
+        scale = torch.clamp(self.logit_scale, min=math.log(1e-3), max=self.max_scale).exp()
         logits = scale * (image_emb @ text_emb.t())  # [B, B]
 
         labels = torch.arange(logits.size(0), device=logits.device)
@@ -192,6 +194,16 @@ class TIPsv2Loss(nn.Module):
     def set_positive_alias(self, positive_alias_list):
         if isinstance(self.global_loss, SiglipSigmoidLoss):
             self.global_loss.set_positive_alias(positive_alias_list)
+
+    def sync_from_model_params(self, model: nn.Module):
+        if hasattr(self.global_loss, "sync_from_model_params"):
+            self.global_loss.sync_from_model_params(model)
+        if not hasattr(model, "logit_scale") and str(getattr(self.global_loss, "cfg_scale", "")).lower() in ("auto", "none"):
+            temp = getattr(getattr(model, "config", None), "temperature", None)
+            if isinstance(temp, (int, float)) and temp > 0 and hasattr(self.global_loss, "logit_scale"):
+                with torch.no_grad():
+                    init_val = min(math.log(1.0 / float(temp)), self.global_loss.max_scale)
+                    self.global_loss.logit_scale.fill_(init_val)
 
     def forward(
         self,

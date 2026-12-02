@@ -248,10 +248,15 @@ class TaxonomyClasses:
 
     def format_prompts(self, template: str) -> List[str]:
         """
-        支持 {latin}, {anchor}, {family}, {order}
+        支持 {latin}, {anchor}, {family}, {order} 以及位置占位符 {}
         """
         prompts = []
+        is_positional = "{}" in template
         for i, (latin, family, order) in enumerate(zip(self.latins, self.families, self.orders)):
+            if is_positional:
+                prompts.append(template.format(latin))
+                continue
+
             fam_clean = family.strip()
             ord_clean = order.strip()
             anchor_clean = self.anchors[i] if (self.anchors and i < len(self.anchors)) else "insect"
@@ -442,6 +447,82 @@ def _load_yaml(path: str) -> dict:
 def write_set_config(out_dir: Path, dataclass_cfg: Any, file_name: str):
     with open(out_dir / file_name, "w", encoding="utf-8") as f:
         json.dump(dataclass_to_dict(dataclass_cfg), f, ensure_ascii=False, indent=2)
+
+
+def resolve_device(devices_arg: str = "auto"):
+    """统一解析计算设备字符串 ('auto', '0', '0,1', '-1'/cpu) -> torch.device。"""
+    import torch
+
+    dev = str(devices_arg).strip() if devices_arg is not None else "auto"
+    if dev in ("-1", "cpu") or not torch.cuda.is_available():
+        return torch.device("cpu")
+    if dev in ("auto", ""):
+        return torch.device("cuda:0")
+    first_dev = dev.split(",")[0].strip()
+    if first_dev.startswith("cuda"):
+        return torch.device(first_dev)
+    return torch.device(f"cuda:{first_dev}")
+
+
+def load_checkpoint_configs(
+    ckpt_path: Union[str, Path],
+    data_config_override: Optional[Union[str, Path]] = None,
+) -> tuple[ModelConfig, DataConfig]:
+    """从检查点同级目录加载 set_model_config.json 与 set_data_config.json（支持外部 data_config 覆盖）。"""
+    ckpt_dir = Path(ckpt_path).resolve().parent
+    model_json = ckpt_dir / "set_model_config.json"
+    if not model_json.is_file():
+        raise FileNotFoundError(f"未在检查点同级目录下找到模型配置快照: {model_json}")
+    with open(model_json, "r", encoding="utf-8") as f:
+        model_cfg = ModelConfig.from_dict(json.load(f))
+
+    if data_config_override:
+        d_path = Path(data_config_override).resolve()
+        if not d_path.is_file():
+            raise FileNotFoundError(f"指定的 data_config 不存在: {d_path}")
+        data_cfg = DataConfig.from_dict(_load_yaml(str(d_path)))
+    else:
+        data_json = ckpt_dir / "set_data_config.json"
+        if not data_json.is_file():
+            raise FileNotFoundError(f"未在检查点同级目录下找到数据配置快照: {data_json}")
+        with open(data_json, "r", encoding="utf-8") as f:
+            data_cfg = DataConfig.from_dict(json.load(f))
+
+    return model_cfg, data_cfg
+
+
+def verify_merged_checkpoint(ckpt_path: Union[str, Path]) -> None:
+    """校验权重文件名、元数据与参数键，拦截未合并的 LoRA 检查点。"""
+    import safetensors
+
+    p = Path(ckpt_path).resolve()
+    if "-lora" in p.name.lower():
+        raise RuntimeError(
+            f"输入权重 '{p.name}' 包含 '-lora' 后缀，属于未合并的 LoRA 增量检查点。"
+            "仅支持全量合并权重，请先调用 models/merger.py 完成融合。"
+        )
+
+    with safetensors.safe_open(str(p), framework="pt") as f:
+        meta = f.metadata() or {}
+        if str(meta.get("use_lora", "")).lower() == "true":
+            raise RuntimeError(
+                f"权重文件 '{p.name}' 元数据标记 use_lora=True。"
+                "请先调用 models/merger.py 完成融合。"
+            )
+        if any("lora_" in k for k in f.keys()):
+            raise RuntimeError(
+                f"权重文件 '{p.name}' 内部检测到 'lora_' 增量参数键。"
+                "请先调用 models/merger.py 完成融合。"
+            )
+
+
+def assert_no_peft_model(model: Any) -> None:
+    """防御性断言：确保模型内部不含未解耦的 PeftModel 实例。"""
+    import peft
+
+    for mod in model.modules():
+        if isinstance(mod, peft.PeftModel):
+            raise RuntimeError("模型中存在未解耦的 PeftModel 实例，请检查配置并确认模型已合并。")
 
 
 def _resolve_pretrained(path: str) -> str:

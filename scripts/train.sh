@@ -7,14 +7,12 @@ cd "$(dirname "$0")/.."
 python train.py \
     --model_config configs/model_config.yaml \
     --data_config  configs/data.yaml \
-    --ckpt_path    outputs/siglip2-20261119/last-lora.safetensors \
-    --resume \
-    --output_dir   ./outputs/siglip2-20261119 \
+    --output_dir   ./outputs/fgclip2-20261202 \
     --freeze_mode  none \
     --batch_size   32 \
     --accumulate   4 \
     --epochs       50 \
     --num_workers  6 \
     --patience     6 \
-    --seed         116564863 \
+    --seed         138546686 \
     "$@"

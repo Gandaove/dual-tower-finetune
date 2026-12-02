@@ -114,6 +114,7 @@ class Trainer:
             gradient_clip_val=cfg.model.grad_clip,
             callbacks=cbs,
             logger=self.tb_logger,
+            enable_checkpointing=False,
             enable_progress_bar=True,
             log_every_n_steps=20,
             limit_val_batches=0,

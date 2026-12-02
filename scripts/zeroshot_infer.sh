@@ -10,5 +10,5 @@ python infer.py \
     --output       outputs/tests/batch1-results/ \
     --save_sheet \
     --topk         1 \
-    --embed_img 
+    --embed_img \
     "$@"

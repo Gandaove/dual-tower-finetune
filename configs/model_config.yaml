@@ -5,18 +5,18 @@
 # 运行期参数(batch_size/epochs/freeze_mode...)由 CLI 传入。
 # ============================================================
 
-arch: siglip2                                              # ["siglip2", "tipsv2", "fgclip2", "bioclip2"]
+arch: fgclip2                                              # ["siglip2", "tipsv2", "fgclip2", "bioclip2"]
 # pretrained_path: "./huggingface_models/tipsv2-b14"
-pretrained_path: "./huggingface_models/siglip2-base-256"
-# pretrained_path: "./huggingface_models/fg-clip2-base"
+# pretrained_path: "./huggingface_models/siglip2-base-256"
+pretrained_path: "./huggingface_models/fg-clip2-base"
 # pretrained_path: "./huggingface_models/bioclip-2"
 trust_remote_code: true                                  # [siglip: t/f; tipsv2/fgclip2: t]
 
-max_text_length: 192                                     # [64, {...}, 196]
+max_text_length: 196                                     # [64, {...}, 196]
 text_padding: max_length                                 # [max_length, longest, false]
 
 # ------------------------- 优化器 ---------------------------
-lr: 0.00006                                                 # 峰值学习率(warmup 结束后的起点)
+lr: 0.00007                                                 # 峰值学习率(warmup 结束后的起点)
 min_lr: 0.00000001                                          # 余弦/线性退火的下界
 optimizer:
   enable: AdamW                                              # ["AdamW", "MuSGD"]
@@ -74,7 +74,7 @@ lora:
   use_rslora: true
   r: 32
   alpha: 64     
-  dropout: 0.2
+  dropout: 0.12
   bias: lora_only                                                 # ["none", "all", "lora_only"]
   apply_to: ["vision", "text"]                                       # 注入哪些塔: vision / text
   target_modules:

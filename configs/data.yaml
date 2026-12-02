@@ -20,7 +20,7 @@ augment:
   close_augment_epoch: 43                  # 该 epoch 起关闭增强(仅保留 resize/normalize)
   resize:
     method: "letterbox"                     # ["shortest_edge", "letterbox", "direct"]
-    size: 256                               # 224 / 256 / 448
+    size: 224                               # 224 / 256 / 448
     interp: "bilinear"                      # ["bilinear", "bicubic", "nearest"]
     pad_value: 114                          # letterbox 填充灰度
   crop:

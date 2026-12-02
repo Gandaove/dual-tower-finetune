@@ -68,9 +68,21 @@ class EpochEvalCallback(pl.Callback):
         super().__init__()
         self.owner = trainer_owner
 
+    def on_fit_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
+        owner = self.owner
+        t_cfg = owner.cfg.train
+        if not (t_cfg.resume and t_cfg.ckpt_path and Path(t_cfg.ckpt_path).is_file()):
+            return
+        _log.info(f"[Resume] 还原优化器与调度器状态，起始 Epoch={owner.start_epoch}")
+        pl_module.load_safetensors(t_cfg.ckpt_path, load_opt=True)
+        trainer.fit_loop.epoch_progress.current.completed = owner.start_epoch
+        trainer.fit_loop.epoch_progress.current.processed = owner.start_epoch
+        trainer.fit_loop.epoch_progress.total.completed = owner.start_epoch
+        trainer.fit_loop.epoch_progress.total.processed = owner.start_epoch
+
     def on_train_epoch_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
         owner = self.owner
-        actual_epoch = owner.start_epoch + trainer.current_epoch
+        actual_epoch = trainer.current_epoch
         close_epoch = owner.cfg.data.augment.close_augment_epoch
         if actual_epoch >= close_epoch and hasattr(owner.dm, "set_augment_status"):
             owner.dm.set_augment_status(False)
@@ -79,7 +91,7 @@ class EpochEvalCallback(pl.Callback):
     def on_train_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
         owner = self.owner
         cfg = owner.cfg
-        actual_epoch = owner.start_epoch + trainer.current_epoch
+        actual_epoch = trainer.current_epoch
         is_ddp = dist.is_available() and dist.is_initialized()
 
         if trainer.is_global_zero:
@@ -129,11 +141,9 @@ class EpochEvalCallback(pl.Callback):
             last_path = str(owner.out / f"last{suffix}.safetensors")
             best_path = str(owner.out / f"best{suffix}.safetensors")
 
-            owner.model.save_safetensors(last_path, epoch=actual_epoch, metric=reg_score, save_optimizer=True, train_config=tc)
-
             is_best = (winner_score > owner.best_metric) if mode == "max" else (winner_score < owner.best_metric)
             if is_best:
-                _log.info("保存 best.safetensors")
+                _log.info(f"保存 best{suffix}.safetensors (来自 {winner_source}, {winner_score:.4f})")
                 owner.best_metric = winner_score
                 owner.best_epoch = actual_epoch
                 owner.best_source = winner_source
@@ -147,18 +157,34 @@ class EpochEvalCallback(pl.Callback):
                     target_metrics = ema_metrics if winner_source == "ema" else reg_metrics
                     current_best_f1 = target_metrics.get("zeroshot_f1", winner_score)
                     Evaluator.save_confusion_png(
-                        winner_cm, 
-                        str(owner.out / "best-confusion-matrix.png"), 
+                        winner_cm,
+                        str(owner.out / "best-confusion-matrix.png"),
                         epoch=actual_epoch,
                         best_f1=float(current_best_f1)
                     )
 
+            owner.model.save_safetensors(
+                last_path,
+                epoch=actual_epoch,
+                metric=reg_score,
+                save_optimizer=True,
+                train_config=tc,
+                best_metric=owner.best_metric,
+                best_epoch=owner.best_epoch,
+            )
+
             si = cfg.train.save_interval
             if si and (actual_epoch + 1) % si == 0:
-                _log.info(f"保存 checkpoint-{actual_epoch}.safetensors")
+                interval_name = f"checkpoint-{actual_epoch}{suffix}.safetensors"
+                _log.info(f"保存 {interval_name}")
                 owner.model.save_safetensors(
-                    str(owner.out / f"checkpoint-{actual_epoch}.safetensors"),
-                    epoch=actual_epoch, metric=reg_score, save_optimizer=True, train_config=tc
+                    str(owner.out / interval_name),
+                    epoch=actual_epoch,
+                    metric=reg_score,
+                    save_optimizer=True,
+                    train_config=tc,
+                    best_metric=owner.best_metric,
+                    best_epoch=owner.best_epoch,
                 )
 
             # 早停判定

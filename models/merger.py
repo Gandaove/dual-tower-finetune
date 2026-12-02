@@ -14,7 +14,7 @@ from torch import nn
 from peft import PeftModel
 
 from models.dual_tower_multimodal import build_dual_tower_model
-from utils.config import Config, DataConfig, ModelConfig, TrainConfig, write_set_config
+from utils.config import Config, TrainConfig, load_checkpoint_configs, write_set_config
 from utils.logger import get_logger
 
 _log = get_logger("merger")
@@ -73,17 +73,7 @@ def merge_lora_weights(cfg: MergeConfig) -> Path:
     if not ckpt_file.is_file():
         raise FileNotFoundError(f"检查点权重未找到: {ckpt_file}")
 
-    ckpt_dir = ckpt_file.parent
-    model_json = ckpt_dir / "set_model_config.json"
-    data_json = ckpt_dir / "set_data_config.json"
-
-    if not model_json.is_file() or not data_json.is_file():
-        raise FileNotFoundError("缺少配置快照: set_model_config.json 或 set_data_config.json")
-
-    with open(model_json, "r", encoding="utf-8") as f:
-        model_cfg = ModelConfig.from_dict(json.load(f))
-    with open(data_json, "r", encoding="utf-8") as f:
-        data_cfg = DataConfig.from_dict(json.load(f))
+    model_cfg, data_cfg = load_checkpoint_configs(ckpt_file)
 
     model_cfg.lora.qlora = False
     model_cfg.gradient_checkpointing = False

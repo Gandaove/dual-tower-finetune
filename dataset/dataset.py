@@ -123,10 +123,14 @@ class HardNegativeBatchSampler(Sampler[List[int]]):
         confusion_json: Optional[str | Path] = None,
         hard_prob: float = 0.8,
         seed: int = 42,
+        rank: int = 0,
+        world_size: int = 1,
     ):
         self.batch_size = batch_size
         self.hard_prob = hard_prob
-        self.rng = random.Random(seed)
+        self.rank = rank
+        self.world_size = max(1, world_size)
+        self.rng = random.Random(seed + rank)
 
         self.alias_to_indices: Dict[str, List[int]] = defaultdict(list)
         for idx, (key, _) in enumerate(dataset_items):
@@ -138,7 +142,8 @@ class HardNegativeBatchSampler(Sampler[List[int]]):
         if confusion_json:
             self._load_confusion_json(Path(confusion_json))
 
-        self.num_batches = max(1, len(dataset_items) // self.batch_size)
+        total_batches = max(1, len(dataset_items) // self.batch_size)
+        self.num_batches = max(1, total_batches // self.world_size)
 
     def _load_confusion_json(self, json_path: Path):
         if not json_path.is_file():
@@ -251,21 +256,24 @@ class DualTowerDataset(Dataset):
             raw = self.lmdb.read(key)
             if raw is not None:
                 return raw
-            
+
         if "+" in key:
             cname, img_name = key.split("+", 1)
-            file_path = self.raw_images_dir / cname / img_name
-            if not file_path.is_file():
-                file_path = self.root / cname / img_name
-            if not file_path.is_file():
-                file_path = self.raw_images_dir / img_name
+            candidates = [
+                self.raw_images_dir / cname / img_name,
+                self.root / cname / img_name,
+            ]
         else:
-            file_path = self.raw_images_dir / cname / key       # error
+            candidates = [
+                self.raw_images_dir / key,
+                self.root / key,
+            ]
 
-        if file_path.is_file():
-            return file_path.read_bytes()
+        for file_path in candidates:
+            if file_path.is_file():
+                return file_path.read_bytes()
 
-        raise FileNotFoundError(f"未找到图像文件: {key} (路径: {file_path})")
+        raise FileNotFoundError(f"未找到图像文件: {key}")
 
     def _sample_caption(self, captions: List[str]) -> str:
         if not captions:
@@ -394,19 +402,38 @@ class DualTowerDataModule(LightningDataModule):
         if self._train_ds is not None:
             self._train_ds.aug_enabled = enabled
 
+    def _resolve_confusion_path(self) -> Optional[Path]:
+        confusion_json = getattr(self.cfg, "confusion_json", None)
+        if not confusion_json:
+            return None
+        cand = Path(confusion_json)
+        if cand.is_file():
+            return cand
+        if not cand.is_absolute():
+            root_cand = self.root / cand
+            if root_cand.is_file():
+                return root_cand
+        return None
+
     def train_dataloader(self) -> DataLoader:
         if self._train_ds is None:
             raise RuntimeError("Train dataset 未初始化，请先调用 setup('fit')")
-        
-        confusion_json = getattr(self.cfg, "confusion_json", None)
-        if confusion_json and Path(confusion_json).is_file():
-            # 使用基于混淆度矩阵的动态 PK 采样器
+
+        is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
+        rank = torch.distributed.get_rank() if is_dist else 0
+        world_size = torch.distributed.get_world_size() if is_dist else 1
+
+        confusion_path = self._resolve_confusion_path()
+        if confusion_path is not None:
+            # 使用基于混淆度矩阵的动态 PK 采样器 (支持 DDP 按 rank 设不同种子并均分步数)
             batch_sampler = HardNegativeBatchSampler(
                 dataset_items=self._train_ds.items,
                 batch_size=self.train_cfg.batch_size,
-                confusion_json=confusion_json,
+                confusion_json=confusion_path,
                 hard_prob=getattr(self.cfg, "hard_prob", 0.8),
                 seed=self.train_cfg.seed,
+                rank=rank,
+                world_size=world_size,
             )
             return DataLoader(
                 self._train_ds,
@@ -416,7 +443,28 @@ class DualTowerDataModule(LightningDataModule):
                 pin_memory=torch.cuda.is_available(),
                 persistent_workers=self.train_cfg.num_workers > 0,
             )
-        
+
+        if world_size > 1:
+            from torch.utils.data.distributed import DistributedSampler
+            sampler = DistributedSampler(
+                self._train_ds,
+                num_replicas=world_size,
+                rank=rank,
+                shuffle=True,
+                seed=self.train_cfg.seed,
+                drop_last=True,
+            )
+            return DataLoader(
+                self._train_ds,
+                batch_size=self.train_cfg.batch_size,
+                sampler=sampler,
+                num_workers=self.train_cfg.num_workers,
+                collate_fn=collate_fn,
+                drop_last=True,
+                pin_memory=torch.cuda.is_available(),
+                persistent_workers=self.train_cfg.num_workers > 0,
+            )
+
         return DataLoader(
             self._train_ds,
             batch_size=self.train_cfg.batch_size,

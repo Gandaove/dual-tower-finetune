@@ -8,5 +8,5 @@ python valid.py \
     --ckpt_path    outputs/bioclip2-20261106/merged/bioclip2-20261109.safetensors \
     --output_dir   outputs/bioclip2-20261106/valid1 \
     --num_workers 4 \
-    --save_confusion_matrix
+    --save_confusion_matrix \
     "$@"

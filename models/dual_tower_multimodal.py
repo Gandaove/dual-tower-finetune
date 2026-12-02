@@ -17,7 +17,7 @@ from transformers import AutoModel, AutoModelForCausalLM, AutoProcessor, AutoTok
 
 from models.loss import build_loss
 from models.optimizer import build_optimizer, build_scheduler
-from utils.config import Config, LoRAConfig as LoraSettingConfig, ModelConfig, TrainConfig
+from utils.config import Config, LoRAConfig as LoraSettingConfig, ModelConfig, TrainConfig, resolve_device
 from utils.logger import get_logger
 
 _log = get_logger("model")
@@ -32,6 +32,12 @@ def _build_peft_config(cfg: LoraSettingConfig, targets: List[str]):
     is_qlora = cfg.qlora
     if is_qlora and t not in ("lora", "dora"):
         raise ValueError(f"QLoRA (4-bit) 仅支持 'lora' 或 'dora'，当前配置为: {t}")
+    if is_qlora and t == "dora":
+        _log.warning(
+            "[QLoRA] 当前同时启用了 qlora=True 与 lora.type='dora'。"
+            "DoRA 在 4-bit NF4 底座上会触发额外反量化与 weight_norm 除法，显著拖慢训练并易导致数值不稳定(NaN)，"
+            "建议切换为 lora.type='lora' 或关闭 qlora。"
+        )
     if t in ("lora", "dora"):
         return peft.LoraConfig(
             r=cfg.r, lora_alpha=cfg.alpha, lora_dropout=cfg.dropout,
@@ -177,14 +183,38 @@ class BaseDualTowerModel(LightningModule, ABC):
     def _get_quantization_config(self) -> Optional[BitsAndBytesConfig]:
         if not self._is_kbit:
             return None
-        compute_dtype = torch.bfloat16 if self.model_cfg.amp == "bf16" else torch.float16
-        _log.info(f"[{self.arch.upper()}] 启用 4-bit NormalFloat (NF4) 量化底座构建 QLoRA...")
+        amp_str = str(self.model_cfg.amp).lower()
+        if "bf16" in amp_str:
+            compute_dtype = torch.bfloat16
+        elif "fp16" in amp_str or amp_str == "16":
+            compute_dtype = torch.float16
+            _log.warning(
+                "[QLoRA] 当前 amp='fp16'，4-bit 量化配合 FP16 计算动态范围较窄，容易在 ViT 残差/注意力下溢出产生 NaN；"
+                "若显卡支持建议改用 amp='bf16'。"
+            )
+        else:
+            compute_dtype = (
+                torch.bfloat16
+                if (torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+                else torch.float32
+            )
+        _log.info(f"[{self.arch.upper()}] 启用 NF4 量化构建 QLoRA (compute_dtype={compute_dtype})...")
         return BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_compute_dtype=compute_dtype,
             bnb_4bit_use_double_quant=True,
         )
+
+    def _get_qlora_device_map(self) -> Optional[Dict[str, int]]:
+        if not (self._is_kbit and torch.cuda.is_available()):
+            return None
+        dev_arg = str(self.train_cfg.devices or "auto").strip()
+        if dev_arg not in ("auto", "", "-1") and "," not in dev_arg:
+            dev = resolve_device(dev_arg)
+            if dev.type == "cuda":
+                return {"": dev.index if dev.index is not None else 0}
+        return {"": torch.cuda.current_device()}
 
     @staticmethod
     def _interpolate_weight(weight_tensor: torch.Tensor, target_len: int) -> torch.Tensor:
@@ -289,12 +319,13 @@ class BaseDualTowerModel(LightningModule, ABC):
 
         # 针对 QLoRA 的特殊预处理
         if self._is_kbit:
-            peft_gc = self.model_cfg.gradient_checkpointing and (self.arch != "tipsv2")
             self.model = peft.prepare_model_for_kbit_training(
                 self.model,
-                use_gradient_checkpointing=peft_gc,
-                gradient_checkpointing_kwargs={"use_reentrant": False} if peft_gc else None
+                use_gradient_checkpointing=False,
             )
+            if self.model_cfg.gradient_checkpointing and self.arch != "tipsv2":
+                if hasattr(self.model, "enable_input_require_grads"):
+                    self.model.enable_input_require_grads()
             vt, tt = self.vision_tower, self.text_tower
         else:
             if self.model_cfg.gradient_checkpointing:
@@ -457,8 +488,16 @@ class BaseDualTowerModel(LightningModule, ABC):
 
     def training_step(self, batch, batch_idx):
         loss = self.base_step(batch)
-        self._log_total += 1
-        self._log_train_loss += loss.detach().float().item()
+        if torch.isfinite(loss):
+            self._log_total += 1
+            self._log_train_loss += loss.detach().float().item()
+        else:
+            target_loss = getattr(self.loss_fn, "global_loss", self.loss_fn)
+            ls = getattr(target_loss, "logit_scale", None)
+            ls_val = f"{ls.detach().float().item():.4f}" if isinstance(ls, torch.Tensor) else "N/A"
+            _log.warning(
+                f"[Train] 检测到非有限 Loss ({loss.detach().float().item()}) @ batch={batch_idx}, logit_scale={ls_val}"
+            )
         self.log("train/loss", loss, prog_bar=True, sync_dist=True, batch_size=batch["image"].size(0))
         return loss
 
@@ -666,7 +705,7 @@ class Siglip(BaseDualTowerModel):
 
     def _build_backbone(self):
         q_cfg = self._get_quantization_config()
-        device_map = {"": torch.cuda.current_device()} if (q_cfg and torch.cuda.is_available()) else None
+        device_map = self._get_qlora_device_map() if q_cfg else None
         m = AutoModel.from_pretrained(
             self.model_cfg.pretrained_path, 
             trust_remote_code=self.model_cfg.trust_remote_code,
@@ -719,7 +758,7 @@ class TIPsv2(BaseDualTowerModel):
 
     def _build_backbone(self):
         q_cfg = self._get_quantization_config()
-        device_map = {"": torch.cuda.current_device()} if (q_cfg and torch.cuda.is_available()) else None
+        device_map = self._get_qlora_device_map() if q_cfg else None
         m = AutoModel.from_pretrained(
             self.model_cfg.pretrained_path,
             trust_remote_code=True,
@@ -840,7 +879,7 @@ class FGClip(BaseDualTowerModel):
 
     def _build_backbone(self):
         q_cfg = self._get_quantization_config()
-        device_map = {"": torch.cuda.current_device()} if (q_cfg and torch.cuda.is_available()) else None
+        device_map = self._get_qlora_device_map() if q_cfg else None
         m = AutoModelForCausalLM.from_pretrained(
             self.model_cfg.pretrained_path,
             trust_remote_code=True,
@@ -948,7 +987,7 @@ class BioClip2(BaseDualTowerModel):
 
     def _build_backbone(self):
         q_cfg = self._get_quantization_config()
-        device_map = {"": torch.cuda.current_device()} if (q_cfg and torch.cuda.is_available()) else None
+        device_map = self._get_qlora_device_map() if q_cfg else None
         m = AutoModel.from_pretrained(
             self.model_cfg.pretrained_path,
             trust_remote_code=self.model_cfg.trust_remote_code,
