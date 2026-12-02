@@ -196,13 +196,15 @@ class ImageProcessor:
         "bilinear": cv2.INTER_LINEAR,
         "bicubic": cv2.INTER_CUBIC,
         "nearest": cv2.INTER_NEAREST,
+        "area": cv2.INTER_AREA,
+        "lanczos": cv2.INTER_LANCZOS4,
     }
 
     def __init__(
         self,
         target_size: Tuple[int, int],  # (height, width)
         resize_method: str = "letterbox",
-        interpolation: str = "bilinear",
+        interpolation: str = "auto",
         mean: Optional[List[float]] = None,
         std: Optional[List[float]] = None,
         bgr_to_rgb: bool = True,
@@ -218,12 +220,12 @@ class ImageProcessor:
 
         if self.resize_method not in ("direct", "letterbox", "shortest_edge"):
             raise ValueError(f"不支持的 resize_method: {self.resize_method}")
-        if self.interpolation_name not in self.INTERPOLATION_MAP:
+        if self.interpolation_name != "auto" and self.interpolation_name not in self.INTERPOLATION_MAP:
             raise ValueError(
                 f"不支持的 interpolation: {self.interpolation_name}，"
-                f"可选: {list(self.INTERPOLATION_MAP.keys())}"
+                f"可选: ['auto', {', '.join(self.INTERPOLATION_MAP.keys())}]"
             )
-        self.interp_flag = self.INTERPOLATION_MAP[self.interpolation_name]
+        self.interp_flag = self.INTERPOLATION_MAP.get(self.interpolation_name, cv2.INTER_LINEAR)
 
         # GPU 归一化参数预置
         self.mean_tensor = None
@@ -243,7 +245,7 @@ class ImageProcessor:
         target_size: Tuple[int, int],
         device: torch.device,
         default_resize: str = "letterbox",
-        default_interpolation: str = "bilinear",
+        default_interpolation: str = "auto",
         default_mean: Optional[List[float]] = None,
         default_std: Optional[List[float]] = None,
     ) -> "ImageProcessor":
@@ -258,18 +260,24 @@ class ImageProcessor:
             device=device,
         )
 
+    def _resolve_cv_interp(self, scale_x: float, scale_y: float) -> int:
+        if self.interpolation_name == "auto":
+            return cv2.INTER_AREA if min(scale_x, scale_y) < 1.0 else cv2.INTER_LINEAR
+        return self.interp_flag
+
     def _resize_direct(
         self, img: np.ndarray
     ) -> Tuple[np.ndarray, Tuple[float, float], Tuple[float, float]]:
         h_orig, w_orig = img.shape[:2]
+        sx, sy = self.target_w / w_orig, self.target_h / h_orig
         resized = cv2.resize(
             img,
             (self.target_w, self.target_h),
-            interpolation=self.interp_flag,
+            interpolation=self._resolve_cv_interp(sx, sy),
         )
         return (
             resized,
-            (self.target_w / w_orig, self.target_h / h_orig),
+            (sx, sy),
             (0.0, 0.0),
         )
 
@@ -281,7 +289,7 @@ class ImageProcessor:
         new_w, new_h = int(round(w_orig * r)), int(round(h_orig * r))
 
         resized = cv2.resize(
-            img, (new_w, new_h), interpolation=self.interp_flag,
+            img, (new_w, new_h), interpolation=self._resolve_cv_interp(r, r),
         )
         dw = (self.target_w - new_w) / 2.0
         dh = (self.target_h - new_h) / 2.0
@@ -307,7 +315,7 @@ class ImageProcessor:
         new_w, new_h = int(round(w_orig * r)), int(round(h_orig * r))
 
         resized = cv2.resize(
-            img, (new_w, new_h), interpolation=self.interp_flag,
+            img, (new_w, new_h), interpolation=self._resolve_cv_interp(r, r),
         )
         crop_x = max(0, (new_w - self.target_w) // 2)
         crop_y = max(0, (new_h - self.target_h) // 2)

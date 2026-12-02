@@ -70,6 +70,7 @@ class LossConfig:
     label_constrain: bool = False
     init_scale: Optional[Union[str, float]] = "auto"
     init_bias: Optional[Union[str, float]] = "auto"
+    consistency_lambda: float = 0.0              # 开启 Clean vs Degraded 一致性损失; <=0 停用
 
 
 @dataclass
@@ -114,8 +115,21 @@ class ModelConfig:
 class AugResize:
     method: str = "letterbox"
     size: int = 256
-    interp: str = "bilinear"
+    interp: str = "auto"                    # ["auto", "bilinear", "bicubic", "nearest", "area", "lanczos"]
+    random_interp: bool = False             # 训练期随机采样插值核 (area/bilinear/bicubic)
     pad_value: int = 114
+
+
+@dataclass
+class AugDegrade:
+    """画质退化增强组 (SomeOf): 模拟前端压缩、重采样、传感器噪点与轻度锐化。"""
+    enabled: bool = True
+    prob: float = 0.5
+    num_ops: int = 2
+    jpeg_quality: List[int] = field(default_factory=lambda: [35, 95])
+    downscale: List[float] = field(default_factory=lambda: [0.35, 0.85])
+    gauss_noise: List[float] = field(default_factory=lambda: [0.01, 0.04])
+    sharpen_alpha: List[float] = field(default_factory=lambda: [0.1, 0.3])
 
 
 @dataclass
@@ -178,7 +192,8 @@ class AugNormalize:
 @dataclass
 class AugmentConfig:
     enabled: bool = True
-    close_augment_epoch: int = 170
+    close_last_epochs: int = 5              # 距离训练结束还剩 N 轮时关闭增强; <=0 不关闭
+    close_augment_epoch: Optional[int] = None
     resize: AugResize = field(default_factory=AugResize)
     crop: AugCrop = field(default_factory=AugCrop)
     flip: float = 0.5
@@ -189,6 +204,7 @@ class AugmentConfig:
     hsv: AugHSV = field(default_factory=AugHSV)
     gauss_blur: AugGaussBlur = field(default_factory=AugGaussBlur)
     erase: AugErase = field(default_factory=AugErase)
+    degrade: AugDegrade = field(default_factory=AugDegrade)
     normalize: AugNormalize = field(default_factory=AugNormalize)
 
 
@@ -325,6 +341,7 @@ class DataConfig:
     anchors_yaml: str = "captions/anchors.yaml"
     caption_sample: str = "random"
     val_caption_sample: str = "first"
+    consistency_ratio: float = 0.0
     augment: AugmentConfig = field(default_factory=AugmentConfig)
 
     @staticmethod

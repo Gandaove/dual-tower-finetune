@@ -13,15 +13,17 @@ val_caption_sample: first                   # 验证集固定取首条, 保证�
 
 confusion_json: outputs/siglip2-20261113/valid1/confusion_intensity.json         # 混淆强度json
 hard_prob: 0.4
+consistency_ratio: 0.5                      # 每个 batch 抽样生成 Clean/Degraded 双视图的比例
 anchors_yaml: /home/syk/pest_cls_dataset/captions/anchors.yaml
 
 augment:
   enabled: true
-  close_augment_epoch: 43                  # 该 epoch 起关闭增强(仅保留 resize/normalize)
+  close_last_epochs: 5                     # 距离训练结束还剩 N 轮时关闭增强; <=0 不关闭
   resize:
     method: "letterbox"                     # ["shortest_edge", "letterbox", "direct"]
     size: 224                               # 224 / 256 / 448
-    interp: "bilinear"                      # ["bilinear", "bicubic", "nearest"]
+    interp: "auto"                          # auto: 缩图(scale<1)用 INTER_AREA 抗混叠，放大(>=1)用 INTER_LINEAR; 可选 ["auto","bilinear","bicubic","nearest","area","lanczos"]
+    random_interp: true                     # 训练期随机采样插值核 (area/bilinear/bicubic)
     pad_value: 114                          # letterbox 填充灰度
   crop:
     enabled: true
@@ -55,6 +57,14 @@ augment:
     prob: 0.4
     range: [0.01, 0.04]
     max_holes: 4
+  degrade:
+    enabled: true
+    prob: 0.5                               # SomeOf 画质退化增强组触发概率
+    num_ops: 2                              # 每次联合抽样执行的退化算子数量
+    jpeg_quality: [35, 95]                  # JPEG 压缩质量区间
+    downscale: [0.35, 0.85]                 # 重采样降尺度比例区间
+    gauss_noise: [0.01, 0.04]               # 高斯噪点归一化标准差区间
+    sharpen_alpha: [0.1, 0.3]               # 轻度锐化强度区间
   normalize:
     mean: [0.5, 0.5, 0.5]         # tipsv2: 0 / siglip2: 0.5
     std: [0.5, 0.5, 0.5]          # tipsv2: 1 / siglip2: 0.5

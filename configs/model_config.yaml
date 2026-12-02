@@ -65,6 +65,7 @@ loss:
   label_constrain: false                                      # 启用 label 约束
   init_scale: auto                                           # ["auto", {float}]; auto 优先读取主干预训练权重
   init_bias: auto
+  consistency_lambda: 0.5                                    # Clean vs Degraded 一致性约束 (>0 开启; 0 停用)
 
 # ------------------------- LoRA -----------------------------
 use_lora: true

@@ -479,15 +479,43 @@ class BaseDualTowerModel(LightningModule, ABC):
         self._scheduler, self._sched_interval = sched, interval
         return {"optimizer": opt, "lr_scheduler": {"scheduler": sched, "interval": interval}}
 
-    def base_step(self, batch):
+    def _prepare_consistency_view(
+        self, images: torch.Tensor, batch: Dict[str, Any]
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """按配置比例对抽中样本提取 no_grad 干净特征，并用退化视图替换进主干前向。"""
+        cons_lambda = float(self.model_cfg.loss.consistency_lambda or 0.0)
+        if not (self.training and cons_lambda > 0.0 and "deg_indices" in batch and batch["deg_indices"].numel() > 0):
+            return images, None, None
+
+        deg_idx = batch["deg_indices"].to(self.device)
+        with torch.no_grad():
+            e_clean = self.get_vision_embedding(images[deg_idx], to_float32=True, return_dense=False)
+            e_clean = F.normalize(e_clean, dim=-1)
+
+        mixed_images = images.clone()
+        mixed_images[deg_idx] = batch["image_deg"].to(device=images.device, dtype=images.dtype)
+        return mixed_images, deg_idx, e_clean
+
+    def base_step(self, batch, return_losses: bool = False):
         images = batch["image"]
         text_inputs = {k: v.to(self.device) for k, v in self.tokenize_text(batch["text"]).items()}
-        img_emb = self.get_vision_embedding(images, to_float32=False, return_dense=False)
+
+        vis_images, deg_idx, e_clean = self._prepare_consistency_view(images, batch)
+        img_emb = self.get_vision_embedding(vis_images, to_float32=False, return_dense=False)
         txt_emb = self.get_text_embedding(text_inputs, to_float32=False, return_dense=False)
-        return self.loss_fn(img_emb, txt_emb, labels=batch.get("label", None))
+        contrast_loss = self.loss_fn(img_emb, txt_emb, labels=batch.get("label", None))
+
+        cons_loss = None
+        total_loss = contrast_loss
+        if e_clean is not None and deg_idx is not None:
+            e_deg = F.normalize(img_emb[deg_idx].float(), dim=-1)
+            cons_loss = (1.0 - (e_deg * e_clean).sum(dim=-1)).mean()
+            total_loss = contrast_loss + float(self.model_cfg.loss.consistency_lambda) * cons_loss
+
+        return (total_loss, contrast_loss, cons_loss) if return_losses else total_loss
 
     def training_step(self, batch, batch_idx):
-        loss = self.base_step(batch)
+        loss, contrast_loss, cons_loss = self.base_step(batch, return_losses=True)
         if torch.isfinite(loss):
             self._log_total += 1
             self._log_train_loss += loss.detach().float().item()
@@ -498,7 +526,12 @@ class BaseDualTowerModel(LightningModule, ABC):
             _log.warning(
                 f"[Train] 检测到非有限 Loss ({loss.detach().float().item()}) @ batch={batch_idx}, logit_scale={ls_val}"
             )
-        self.log("train/loss", loss, prog_bar=True, sync_dist=True, batch_size=batch["image"].size(0))
+        bs = batch["image"].size(0)
+        self.log("train/loss", loss, prog_bar=True, sync_dist=True, batch_size=bs)
+        self.log("loss/total", loss, prog_bar=False, sync_dist=True, batch_size=bs)
+        self.log("loss/contrastive", contrast_loss, prog_bar=False, sync_dist=True, batch_size=bs)
+        if cons_loss is not None:
+            self.log("loss/consistency", cons_loss, prog_bar=False, sync_dist=True, batch_size=bs)
         return loss
 
     def validation_step(self, batch, batch_idx):

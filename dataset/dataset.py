@@ -228,12 +228,14 @@ class DualTowerDataset(Dataset):
         is_train: bool = False,
         images_path: Optional[str] = None,
         caption_sample_mode: str = "random",
+        consistency_ratio: float = 0.0,
     ):
         self.items: List[Tuple[str, List[str]]] = list(manifest.items())
         self.root = Path(root)
         self.transform = transform
         self.is_train = is_train
         self.caption_sample_mode = caption_sample_mode
+        self.consistency_ratio = max(0.0, min(1.0, float(consistency_ratio)))
         assert self.caption_sample_mode in ('random', 'first', 'concat'), f"Unsupport caption sample mode: {self.caption_sample_mode}"
         self._aug_enabled = torch.tensor([1 if is_train else 0], dtype=torch.uint8).share_memory_()
 
@@ -295,7 +297,13 @@ class DualTowerDataset(Dataset):
         img_rgb = self.io.decode(raw_bytes)
 
         use_aug = self.is_train and self.aug_enabled
-        pixel_tensor = self.transform(img_rgb, train=use_aug)
+        if use_aug and self.consistency_ratio > 0.0 and random.random() < self.consistency_ratio:
+            pixel_tensor, deg_tensor = self.transform.apply_pair(img_rgb)
+            has_deg = True
+        else:
+            pixel_tensor = self.transform(img_rgb, train=use_aug)
+            deg_tensor = None
+            has_deg = False
 
         caption = self._sample_caption(captions)
         # 从规范 Key "{alias}+{image_name}" 中剥离中文全拼名作为分类 Ground Truth
@@ -303,6 +311,8 @@ class DualTowerDataset(Dataset):
 
         return {
             "image": pixel_tensor,
+            "image_deg": deg_tensor,
+            "has_deg": has_deg,
             "text": caption,
             "label": label,
             "path": key,
@@ -310,12 +320,17 @@ class DualTowerDataset(Dataset):
 
 
 def collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
-    return {
+    out = {
         "image": torch.stack([b["image"] for b in batch], dim=0),
         "text": [b["text"] for b in batch],
         "label": [b["label"] for b in batch],
         "path": [b["path"] for b in batch],
     }
+    deg_indices = [i for i, b in enumerate(batch) if b.get("has_deg")]
+    if deg_indices:
+        out["deg_indices"] = torch.tensor(deg_indices, dtype=torch.long)
+        out["image_deg"] = torch.stack([batch[i]["image_deg"] for i in deg_indices], dim=0)
+    return out
 
 
 class DualTowerDataModule(LightningDataModule):
@@ -327,6 +342,7 @@ class DualTowerDataModule(LightningDataModule):
         super().__init__()
         self.cfg = data_cfg
         self.train_cfg = train_cfg
+        self.consistency_ratio = max(0.0, min(1.0, float(data_cfg.consistency_ratio)))
         self.root = Path(data_cfg.root)
         self.transform = DualTowerTransforms(data_cfg)
 
@@ -377,6 +393,7 @@ class DualTowerDataModule(LightningDataModule):
                 is_train=True,
                 images_path=self._resolved_images_path,
                 caption_sample_mode=self.cfg.caption_sample,
+                consistency_ratio=self.consistency_ratio,
             )
 
         if is_eval:

@@ -83,10 +83,15 @@ class EpochEvalCallback(pl.Callback):
     def on_train_epoch_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
         owner = self.owner
         actual_epoch = trainer.current_epoch
-        close_epoch = owner.cfg.data.augment.close_augment_epoch
-        if actual_epoch >= close_epoch and hasattr(owner.dm, "set_augment_status"):
+        aug_cfg = owner.cfg.data.augment
+        if aug_cfg.close_last_epochs > 0:
+            close_epoch = max(0, owner.cfg.train.epochs - aug_cfg.close_last_epochs)
+        else:
+            close_epoch = aug_cfg.close_augment_epoch
+
+        if close_epoch is not None and actual_epoch >= close_epoch and hasattr(owner.dm, "set_augment_status"):
             owner.dm.set_augment_status(False)
-            _log.info(f"[Augment] 当前 epoch {actual_epoch} >= {close_epoch}，关闭数据增强")
+            _log.info(f"[Augment] 当前 epoch {actual_epoch} >= {close_epoch} (距结束 <= {aug_cfg.close_last_epochs} 轮)，关闭数据增强")
 
     def on_train_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
         owner = self.owner
@@ -129,7 +134,14 @@ class EpochEvalCallback(pl.Callback):
             owner.metrics_csv.append(row, is_global_zero=True)
 
             if trainer.logger is not None:
-                tb_scalars = {"epoch/train_loss": avg_train_loss, "epoch/lr": current_lr}
+                tb_scalars = {
+                    "epoch/lr": current_lr,
+                    "loss/epoch_train": avg_train_loss,
+                }
+                if "loss" in reg_metrics and isinstance(reg_metrics["loss"], (int, float)):
+                    tb_scalars["loss/epoch_val"] = float(reg_metrics["loss"])
+                if ema_metrics and "loss" in ema_metrics and isinstance(ema_metrics["loss"], (int, float)):
+                    tb_scalars["loss/epoch_val_ema"] = float(ema_metrics["loss"])
                 for k, v in reg_metrics.items():
                     if isinstance(v, (int, float)): tb_scalars[f"val/{k}"] = float(v)
                 if ema_metrics:
