@@ -5,6 +5,7 @@ import json
 import pickle
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import peft
@@ -73,6 +74,8 @@ class BaseDualTowerModel(LightningModule, ABC):
         self.model, self.processor = self._build_backbone()
 
         self.customize_text_length(self.max_text_length)
+        self._preloaded_base_ckpt: Optional[str] = None
+        self._maybe_preload_merged_ckpt()
 
         self._configure_freezing()
         if model_cfg.gradient_checkpointing:
@@ -638,19 +641,116 @@ class BaseDualTowerModel(LightningModule, ABC):
         st.save_file(tensors, path, metadata=meta)
 
     @staticmethod
+    def _is_lora_ckpt(meta: Dict[str, str], keys: List[str]) -> bool:
+        return str(meta.get("use_lora", "")).lower() == "true" or any("lora_" in k for k in keys)
+
+    def _validate_ckpt_arch(self, meta: Dict[str, str], path: str) -> None:
+        ckpt_arch = str(meta.get("arch", "")).strip().lower()
+        if ckpt_arch and ckpt_arch != self.arch:
+            raise ValueError(
+                f"检查点架构与当前配置不匹配: ckpt='{ckpt_arch}' vs config='{self.arch}' ({path})"
+            )
+
+    def _maybe_preload_merged_ckpt(self) -> None:
+        """在 PEFT 包装之前预加载已合并/全量检查点，确保主干权重全匹配且 DoRA magnitude 基于新权重初始化。"""
+        ckpt_path = self.train_cfg.ckpt_path
+        if not (ckpt_path and Path(ckpt_path).is_file()):
+            return
+
+        resolved = str(Path(ckpt_path).resolve())
+        with st.safe_open(resolved, framework="pt") as f:
+            meta, keys = f.metadata() or {}, list(f.keys())
+            self._validate_ckpt_arch(meta, resolved)
+            if self._is_lora_ckpt(meta, keys):
+                if not self.model_cfg.use_lora:
+                    raise RuntimeError(
+                        f"输入权重 '{Path(resolved).name}' 为未合并的 LoRA 检查点，无法直接用于全量微调 (use_lora=False)。"
+                        "请先调用 models/merger.py 完成合并。"
+                    )
+                return
+
+            if self._is_kbit:
+                raise RuntimeError(
+                    f"QLoRA (4-bit) 模式下不支持从合并后的全精度 safetensors '{Path(resolved).name}' 直接覆盖量化底座；"
+                    "请将合并权重保存为 HuggingFace 目录并在 pretrained_path 中指定，或关闭 qlora。"
+                )
+
+            model_state = self.model.state_dict()
+            skip_prefixes = ("optimizer.", "scheduler.", "loss_fn.", "ema.")
+            clean_sd = {}
+            unmatched = []
+            for k in keys:
+                if k.startswith(skip_prefixes):
+                    continue
+                if k in model_state:
+                    clean_sd[k] = self._align_shape(f.get_tensor(k), model_state[k])
+                else:
+                    unmatched.append(k)
+
+            missing, unexpected = self.model.load_state_dict(clean_sd, strict=False)
+            self._preloaded_base_ckpt = resolved
+            _log.info(
+                f"[Preload] PEFT 注入前已加载基座权重 '{Path(resolved).name}': "
+                f"命中 {len(clean_sd)}/{len(model_state)} 个张量"
+            )
+            if unmatched:
+                _log.warning(f"[Preload] 检查点存在 {len(unmatched)} 个未匹配键 (示例: {unmatched[:3]})")
+            if unexpected:
+                _log.warning(f"[Preload] 存在 {len(unexpected)} 个意外键 (示例: {unexpected[:3]})")
+
+    @staticmethod
     def _align_shape(src: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         if src.numel() == target.numel() and src.shape != target.shape:
             return src.view_as(target)
         return src
 
-    def _unpack_model_and_loss(self, f, keys: List[str]):
-        model_state = self.model.state_dict()
-        skip_prefixes = ("optimizer.", "scheduler.", "loss_fn.", "ema.")
-        clean_sd = {
-            k: self._align_shape(f.get_tensor(k), model_state[k]) if k in model_state else f.get_tensor(k)
-            for k in keys if not k.startswith(skip_prefixes)
-        }
-        self.model.load_state_dict(clean_sd, strict=False)
+    def _remap_key_to_peft(self, k: str, model_state: Dict[str, torch.Tensor]) -> Optional[str]:
+        if k in model_state:
+            return k
+        # 兼容将未包装的 merged 权重直接 load_safetensors 到 PEFT 包装模型
+        for prefix in ("vision_model.", "text_model.", "vision_encoder.", "text_encoder."):
+            if k.startswith(prefix):
+                rest = k[len(prefix) :]
+                cand_plain = f"{prefix}base_model.model.{rest}"
+                if cand_plain in model_state:
+                    return cand_plain
+                if "." in rest:
+                    mod_path, attr = rest.rsplit(".", 1)
+                    cand_base = f"{prefix}base_model.model.{mod_path}.base_layer.{attr}"
+                    if cand_base in model_state:
+                        return cand_base
+        return None
+
+    def _unpack_model_and_loss(self, f, keys: List[str], meta: Dict[str, str], path: str = ""):
+        self._validate_ckpt_arch(meta, path)
+        is_lora_ckpt = self._is_lora_ckpt(meta, keys)
+        if is_lora_ckpt and not self.model_cfg.use_lora:
+            raise RuntimeError(
+                f"输入权重 '{Path(path).name}' 为未合并的 LoRA 检查点，无法加载到 use_lora=False 的全量模型。"
+                "请先调用 models/merger.py 完成合并。"
+            )
+
+        skip_model_reload = bool(
+            path and self._preloaded_base_ckpt and str(Path(path).resolve()) == self._preloaded_base_ckpt
+        )
+        if not skip_model_reload:
+            model_state = self.model.state_dict()
+            skip_prefixes = ("optimizer.", "scheduler.", "loss_fn.", "ema.")
+            clean_sd = {}
+            unmatched = []
+            for k in keys:
+                if k.startswith(skip_prefixes):
+                    continue
+                target_k = self._remap_key_to_peft(k, model_state)
+                if target_k is not None:
+                    clean_sd[target_k] = self._align_shape(f.get_tensor(k), model_state[target_k])
+                else:
+                    unmatched.append(k)
+
+            self.model.load_state_dict(clean_sd, strict=False)
+            _log.info(f"[Load] 模型权重已载入 '{Path(path).name}': 命中 {len(clean_sd)} 个张量")
+            if unmatched:
+                _log.warning(f"[Load] 检查点存在 {len(unmatched)} 个未匹配权重键 (示例: {unmatched[:3]})")
 
         loss_state = self.loss_fn.state_dict()
         loss_sd = {}
@@ -663,7 +763,7 @@ class BaseDualTowerModel(LightningModule, ABC):
                     loss_sd[sk] = self._align_shape(f.get_tensor(k), target_p)
         if loss_sd:
             self.loss_fn.load_state_dict(loss_sd, strict=False)
-        if hasattr(self.loss_fn, "sync_from_model_params"):
+        elif hasattr(self.loss_fn, "sync_from_model_params"):
             self.loss_fn.sync_from_model_params(self.model)
 
     def _unpack_ema(self, f, keys: List[str]):
@@ -717,7 +817,7 @@ class BaseDualTowerModel(LightningModule, ABC):
     def load_safetensors(self, path: str, load_opt: bool = True) -> Dict[str, str]:
         with st.safe_open(path, framework="pt") as f:
             meta, keys = f.metadata() or {}, list(f.keys())
-            self._unpack_model_and_loss(f, keys)
+            self._unpack_model_and_loss(f, keys, meta, path=path)
             self._unpack_ema(f, keys)
             if load_opt:
                 self._unpack_optimizer(f, keys, meta)

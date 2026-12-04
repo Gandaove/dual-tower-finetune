@@ -4,8 +4,8 @@
 
 root: /home/syk/pest_cls_dataset            # 数据集根目录
 images: captions/multimodal.lmdb                       
-train: captions/v7/train.json         # 相对 root
-val: captions/v7/valid.json
+train: captions/train-split/train.json         # 相对 root
+val: captions/train-split/valid.json
 class_map_csv: captions/taxonomy.csv         # 包含[pest_name, alias, pest_latin_name]
 
 caption_sample: random                      # caption 采样策略: ["random", "first", "concat"]
