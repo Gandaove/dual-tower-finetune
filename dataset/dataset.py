@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import os
 import random
 from pathlib import Path
-from collections import defaultdict, Counter
+from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union, Iterator
 
 import cv2
@@ -17,7 +18,7 @@ from pytorch_lightning import LightningDataModule
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from dataset.augment import DualTowerTransforms
-from utils.config import DataConfig, TrainConfig, TaxonomyClasses
+from utils.config import DataConfig, SamplerConfig, TrainConfig, TaxonomyClasses
 from utils.logger import get_logger
 
 _log = get_logger("data")
@@ -110,43 +111,61 @@ class ImageIOHandler:
 
 
 class HardNegativeBatchSampler(Sampler[List[int]]):
-    """基于混淆度矩阵的动态 PK 批次采样器 (P=batch_size, K=1)。
-      1. 每个 Batch 随机挑选一个锚点物种 (Anchor Class);
-      2. 依据混淆强度转移分布，挑选与其最易混淆的 (batch_size - 1) 个不同物种;
-      3. 各类别内仅随机抽取 1 个样本索引，杜绝 Batch 内同类误杀与类内碰撞。(不足batch_size则随机取样补全)
+    """均衡多样性与混淆矩阵联合引导的批次采样器。
+
+    - class_balance (β in [0, 1]): 0=自然分布, 越大越均衡且越排斥 batch 内同类重复, 1=完全均衡且严格无同类。
+    - confusion_json + hard_prob: 以一定概率依据混淆强度挑选与锚点最易混淆的竞争物种。
+    - 类内使用洗牌队列并跨 epoch 延续，降低同一类下重复采样的频次；DDP 下共享种子并按 rank 切片避免撞车。
     """
 
     def __init__(
         self,
         dataset_items: List[Tuple[str, List[str]]],
         batch_size: int,
+        class_balance: float = 0.0,
         confusion_json: Optional[str | Path] = None,
-        hard_prob: float = 0.8,
+        hard_prob: float = 0.0,
         seed: int = 42,
         rank: int = 0,
         world_size: int = 1,
+        log_info: bool = True,
     ):
         self.batch_size = batch_size
-        self.hard_prob = hard_prob
+        self.class_balance = max(0.0, min(1.0, float(class_balance)))
+        self.hard_prob = max(0.0, min(1.0, float(hard_prob)))
         self.rank = rank
         self.world_size = max(1, world_size)
-        self.rng = random.Random(seed + rank)
+        # 所有 rank 使用相同随机种子与类别序，保证全局 batch 划分同步且互补
+        self.rng = random.Random(seed)
 
         self.alias_to_indices: Dict[str, List[int]] = defaultdict(list)
         for idx, (key, _) in enumerate(dataset_items):
-            alias = key.split("+", 1)[0] if "+" in key else Path(key).parent.name
-            self.alias_to_indices[alias].append(idx)
+            raw_alias = key.split("+", 1)[0] if "+" in key else Path(key).parent.name
+            self.alias_to_indices[raw_alias.strip().lower()].append(idx)
 
-        self.all_aliases = list(self.alias_to_indices.keys())
+        self.all_aliases = sorted(self.alias_to_indices.keys())
+        self.class_weights = [
+            float(len(self.alias_to_indices[a])) ** (1.0 - self.class_balance) for a in self.all_aliases
+        ]
+        self.class_cum_weights = list(itertools.accumulate(self.class_weights))
+        self._queues: Dict[str, List[int]] = {}
+
         self.confusion_distributions: Dict[str, Tuple[List[str], List[float]]] = {}
         if confusion_json:
-            self._load_confusion_json(Path(confusion_json))
+            self._load_confusion_json(Path(confusion_json), log_info=log_info)
+        elif log_info:
+            _log.info(
+                f"[Sampler] 启用均衡多样性采样器 (无混淆矩阵) | "
+                f"classes={len(self.all_aliases)} | class_balance={self.class_balance:.2f}"
+            )
 
         total_batches = max(1, len(dataset_items) // self.batch_size)
         self.num_batches = max(1, total_batches // self.world_size)
 
-    def _load_confusion_json(self, json_path: Path):
+    def _load_confusion_json(self, json_path: Path, log_info: bool = True):
         if not json_path.is_file():
+            if log_info:
+                _log.warning(f"[Sampler] 未找到混淆矩阵文件: {json_path}，已跳过难负例采样")
             return
         with open(json_path, "r", encoding="utf-8") as f:
             raw_data: Dict[str, Dict[str, float]] = json.load(f)
@@ -159,12 +178,26 @@ class HardNegativeBatchSampler(Sampler[List[int]]):
             cands, weights = [], []
             for dst, score in targets.items():
                 dst_clean = dst.strip().lower()
-                if dst_clean in self.alias_to_indices and dst_clean != src_clean:
+                w = float(score)
+                if w > 0.0 and dst_clean in self.alias_to_indices and dst_clean != src_clean:
                     cands.append(dst_clean)
-                    weights.append(float(score))
+                    weights.append(w)
 
             if cands:
                 self.confusion_distributions[src_clean] = (cands, weights)
+
+        if log_info:
+            matched = len(self.confusion_distributions)
+            total = len(self.all_aliases)
+            ratio = matched / max(1, total)
+            _log.info(
+                f"[Sampler] 混淆矩阵加载完成: 匹配 {matched}/{total} 类 ({ratio:.1%}) | "
+                f"class_balance={self.class_balance:.2f} | hard_prob={self.hard_prob:.2f}"
+            )
+            if matched == 0 or ratio < 0.2:
+                _log.warning(
+                    f"[Sampler] 混淆矩阵类覆盖率过低 ({matched}/{total}, {ratio:.1%})，请检查 alias 命名是否与数据集一致"
+                )
 
     def _weighted_sample_no_replace(self, pop: List[str], weights: List[float], k: int) -> List[str]:
         p, w = list(pop), list(weights)
@@ -177,46 +210,67 @@ class HardNegativeBatchSampler(Sampler[List[int]]):
             w.pop(idx)
         return res
 
+    def _pop_sample(self, alias: str) -> int:
+        q = self._queues.get(alias)
+        if not q:
+            q = list(self.alias_to_indices[alias])
+            self.rng.shuffle(q)
+            self._queues[alias] = q
+        return q.pop()
+
+    def _make_batch(self) -> List[int]:
+        anchor = self.rng.choices(self.all_aliases, cum_weights=self.class_cum_weights, k=1)[0]
+        selected = [anchor]
+        selected_set = {anchor}
+
+        if (
+            self.confusion_distributions
+            and self.hard_prob > 0.0
+            and self.rng.random() < self.hard_prob
+            and anchor in self.confusion_distributions
+        ):
+            cands, weights = self.confusion_distributions[anchor]
+            k = min(len(cands), self.batch_size - 1)
+            if k > 0:
+                chosen_hards = self._weighted_sample_no_replace(cands, weights, k)
+                selected.extend(chosen_hards)
+                selected_set.update(chosen_hards)
+
+        num_total_classes = len(self.all_aliases)
+        while len(selected) < self.batch_size:
+            picked = None
+            for _ in range(32):
+                cand = self.rng.choices(self.all_aliases, cum_weights=self.class_cum_weights, k=1)[0]
+                if (
+                    cand not in selected_set
+                    or len(selected_set) >= num_total_classes
+                    or self.rng.random() >= self.class_balance
+                ):
+                    picked = cand
+                    break
+            if picked is None:
+                rem_pairs = [(a, w) for a, w in zip(self.all_aliases, self.class_weights) if a not in selected_set]
+                if rem_pairs:
+                    rem_aliases, rem_weights = zip(*rem_pairs)
+                    picked = self.rng.choices(rem_aliases, weights=rem_weights, k=1)[0]
+                else:
+                    picked = self.rng.choices(self.all_aliases, cum_weights=self.class_cum_weights, k=1)[0]
+            selected.append(picked)
+            selected_set.add(picked)
+
+        batch_indices = [self._pop_sample(alias) for alias in selected]
+        self.rng.shuffle(batch_indices)
+        return batch_indices
+
     def __len__(self) -> int:
         return self.num_batches
 
     def __iter__(self) -> Iterator[List[int]]:
-        for _ in range(self.num_batches):
-            anchor = self.rng.choice(self.all_aliases)
-            selected_aliases = [anchor]
-
-            # 优先依据混淆权重挑选竞争物种
-            if self.rng.random() < self.hard_prob and anchor in self.confusion_distributions:
-                cands, weights = self.confusion_distributions[anchor]
-                k = min(len(cands), self.batch_size - 1)
-                selected_aliases.extend(self._weighted_sample_no_replace(cands, weights, k))
-
-            # 补齐剩余类别，确保类别去重最大化
-            remains = [a for a in self.all_aliases if a not in selected_aliases]
-            self.rng.shuffle(remains)
-            selected_aliases.extend(remains)
-
-            # 截断或自适应平铺至 batch_size
-            if len(selected_aliases) >= self.batch_size:
-                final_aliases = selected_aliases[: self.batch_size]
-            else:
-                # 兼容类别数小于 batch_size: 优先复用高混淆类与锚点
-                extra_needed = self.batch_size - len(selected_aliases)
-                extra = self.rng.choices(selected_aliases, k=extra_needed)
-                final_aliases = selected_aliases + extra
-
-            # 类别内抽样 (优先无放回以压低图像重复率)
-            batch_indices = []
-            counts = Counter(final_aliases)
-            for alias, count in counts.items():
-                pool = self.alias_to_indices[alias]
-                if len(pool) >= count:
-                    batch_indices.extend(self.rng.sample(pool, count))
-                else:
-                    batch_indices.extend(self.rng.choices(pool, k=count))
-
-            self.rng.shuffle(batch_indices)
-            yield batch_indices
+        global_batches = self.num_batches * self.world_size
+        for i in range(global_batches):
+            batch = self._make_batch()
+            if i % self.world_size == self.rank:
+                yield batch
 
 
 class DualTowerDataset(Dataset):
@@ -352,6 +406,7 @@ class DualTowerDataModule(LightningDataModule):
         self._train_ds: Optional[DualTowerDataset] = None
         self._val_ds: Optional[DualTowerDataset] = None
         self._resolved_images_path: Optional[str] = None
+        self._sampler_logged: bool = False
 
     @property
     def cname_classes(self) -> List[str]:
@@ -419,8 +474,9 @@ class DualTowerDataModule(LightningDataModule):
         if self._train_ds is not None:
             self._train_ds.aug_enabled = enabled
 
-    def _resolve_confusion_path(self) -> Optional[Path]:
-        confusion_json = getattr(self.cfg, "confusion_json", None)
+    def _resolve_confusion_path(self, warn: bool = False) -> Optional[Path]:
+        sampler_cfg = self.cfg.sampler or SamplerConfig()
+        confusion_json = getattr(sampler_cfg, "confusion_json", None)
         if not confusion_json:
             return None
         cand = Path(confusion_json)
@@ -430,6 +486,8 @@ class DualTowerDataModule(LightningDataModule):
             root_cand = self.root / cand
             if root_cand.is_file():
                 return root_cand
+        if warn:
+            _log.warning(f"[Sampler] 未找到混淆矩阵文件: {confusion_json}，已跳过难负例采样")
         return None
 
     def train_dataloader(self) -> DataLoader:
@@ -440,18 +498,25 @@ class DualTowerDataModule(LightningDataModule):
         rank = torch.distributed.get_rank() if is_dist else 0
         world_size = torch.distributed.get_world_size() if is_dist else 1
 
-        confusion_path = self._resolve_confusion_path()
-        if confusion_path is not None:
-            # 使用基于混淆度矩阵的动态 PK 采样器 (支持 DDP 按 rank 设不同种子并均分步数)
+        sampler_cfg = self.cfg.sampler or SamplerConfig()
+        class_balance = max(0.0, min(1.0, float(sampler_cfg.class_balance)))
+        hard_prob = max(0.0, min(1.0, float(sampler_cfg.hard_prob)))
+        should_log = (rank == 0 and not self._sampler_logged)
+        confusion_path = self._resolve_confusion_path(warn=should_log)
+
+        if class_balance > 0.0 or (confusion_path is not None and hard_prob > 0.0):
             batch_sampler = HardNegativeBatchSampler(
                 dataset_items=self._train_ds.items,
                 batch_size=self.train_cfg.batch_size,
+                class_balance=class_balance,
                 confusion_json=confusion_path,
-                hard_prob=getattr(self.cfg, "hard_prob", 0.8),
+                hard_prob=hard_prob,
                 seed=self.train_cfg.seed,
                 rank=rank,
                 world_size=world_size,
+                log_info=should_log,
             )
+            self._sampler_logged = True
             return DataLoader(
                 self._train_ds,
                 batch_sampler=batch_sampler,
@@ -460,6 +525,8 @@ class DualTowerDataModule(LightningDataModule):
                 pin_memory=torch.cuda.is_available(),
                 persistent_workers=self.train_cfg.num_workers > 0,
             )
+
+        self._sampler_logged = True
 
         if world_size > 1:
             from torch.utils.data.distributed import DistributedSampler

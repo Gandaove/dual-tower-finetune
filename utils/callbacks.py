@@ -138,15 +138,22 @@ class EpochEvalCallback(pl.Callback):
                     "epoch/lr": current_lr,
                     "loss/epoch_train": avg_train_loss,
                 }
-                if "loss" in reg_metrics and isinstance(reg_metrics["loss"], (int, float)):
-                    tb_scalars["loss/epoch_val"] = float(reg_metrics["loss"])
-                if ema_metrics and "loss" in ema_metrics and isinstance(ema_metrics["loss"], (int, float)):
-                    tb_scalars["loss/epoch_val_ema"] = float(ema_metrics["loss"])
+                loss_map = {
+                    "val_instance_loss": "val_instance",
+                    "val_class_loss": "val_class",
+                }
+                for src_k, dst_k in loss_map.items():
+                    if src_k in reg_metrics and isinstance(reg_metrics[src_k], (int, float)):
+                        tb_scalars[f"loss/{dst_k}"] = float(reg_metrics[src_k])
+                    if ema_metrics and src_k in ema_metrics and isinstance(ema_metrics[src_k], (int, float)):
+                        tb_scalars[f"loss/{dst_k}_ema"] = float(ema_metrics[src_k])
                 for k, v in reg_metrics.items():
-                    if isinstance(v, (int, float)): tb_scalars[f"val/{k}"] = float(v)
+                    if k not in loss_map and isinstance(v, (int, float)):
+                        tb_scalars[f"val/{k}"] = float(v)
                 if ema_metrics:
                     for k, v in ema_metrics.items():
-                        if isinstance(v, (int, float)): tb_scalars[f"val_ema/{k}"] = float(v)
+                        if k not in loss_map and isinstance(v, (int, float)):
+                            tb_scalars[f"val_ema/{k}"] = float(v)
                 trainer.logger.log_metrics(tb_scalars, step=actual_epoch)
 
             suffix = owner.model.ckpt_suffix

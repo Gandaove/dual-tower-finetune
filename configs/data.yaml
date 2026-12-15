@@ -11,10 +11,13 @@ class_map_csv: captions/taxonomy.csv         # 包含[pest_name, alias, pest_lat
 caption_sample: random                      # caption 采样策略: ["random", "first", "concat"]
 val_caption_sample: first                   # 验证集固定取首条, 保证指标可复现
 
-confusion_json: outputs/siglip2-20261113/valid1/confusion_intensity.json         # 混淆强度json
-hard_prob: 0.4
 consistency_ratio: 0.5                      # 每个 batch 抽样生成 Clean/Degraded 双视图的比例
 anchors_yaml: /home/syk/pest_cls_dataset/captions/anchors.yaml
+
+sampler:
+  class_balance: 0.6                        # [0.0~1.0] 0=自然分布(纯shuffle); 越大越均衡且越排斥batch内同类重复; 1.0=完全均衡+严格无同类
+  confusion_json: outputs/siglip2-20261210/valid1/confusion_intensity.json  # 混淆强度 json (null 或不存在则不使用难负例)
+  hard_prob: 0.4                            # [0.0~1.0] 按混淆矩阵抽竞争类的概率 (仅当 confusion_json 有效时生效)
 
 augment:
   enabled: true
@@ -59,7 +62,7 @@ augment:
     max_holes: 4
   degrade:
     enabled: true
-    prob: 0.5                               # SomeOf 画质退化增强组触发概率
+    prob: 0.4                               # SomeOf 画质退化增强组触发概率
     num_ops: 2                              # 每次联合抽样执行的退化算子数量
     jpeg_quality: [35, 95]                  # JPEG 压缩质量区间
     downscale: [0.35, 0.85]                 # 重采样降尺度比例区间

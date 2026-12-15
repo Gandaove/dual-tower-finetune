@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 python export.py \
-    --ckpt_path outputs/siglip2-20261119/merged/siglip2-20261120.safetensors \
+    --ckpt_path outputs/siglip2-20261211/merged/siglip2-20261212.safetensors \
     --output_dir tests/siglip2 \
     --target_format engine \
     --precision bf16 \

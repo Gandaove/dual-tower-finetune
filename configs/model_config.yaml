@@ -16,7 +16,7 @@ max_text_length: 196                                     # [64, {...}, 196]
 text_padding: max_length                                 # [max_length, longest, false]
 
 # ------------------------- 优化器 ---------------------------
-lr: 0.00007                                                 # 峰值学习率(warmup 结束后的起点)
+lr: 0.00005                                                 # 峰值学习率(warmup 结束后的起点)
 min_lr: 0.00000001                                          # 余弦/线性退火的下界
 optimizer:
   enable: AdamW                                              # ["AdamW", "MuSGD"]
@@ -36,7 +36,7 @@ optimizer:
 # ------------------------- 调度器 ---------------------------
 scheduler:
   enable: cosine                                             # ["linear", "cosine", "onecycle", "multistep"]
-  warmup_epochs: 5                                          
+  warmup_epochs: 3                                          
   warmup_start_factor: 0.1                                  # warmup 起始 lr = lr * factor
   interval: step                                             # ["step", "epoch"] 调度粒度
   multistep:
@@ -54,7 +54,7 @@ ema: 0.999                                                      # 指数滑动�
 grad_clip: 3.0                                               # 梯度裁剪范数; null 关闭
 label_smoothing: 0.02                                         # 仅对 InfoNCE 类损失生效
 compile: false                                               # torch.compile 加速开关
-gradient_checkpointing: true                                 # 节省显存
+gradient_checkpointing: false                                 # 节省显存
 
 # ------------------------- 损失 -----------------------------
 loss:

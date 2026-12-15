@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 import matplotlib
 import contextlib
 matplotlib.use("Agg")
@@ -112,6 +113,36 @@ class Evaluator:
 
         return {f"{prefix}_R@{k}": round(correct_counts[k] / n, 4) for k in ks}
 
+    @staticmethod
+    def _compute_class_loss_sum(
+        eval_mod, sim_logits: torch.Tensor, targets: torch.Tensor
+    ) -> Tuple[float, int]:
+        """基于类别原型相似度矩阵计算有效分类样本的损失总和。"""
+        valid_mask = targets >= 0
+        if not valid_mask.any():
+            return 0.0, 0
+
+        valid_sim = sim_logits[valid_mask].float()
+        valid_targets = targets[valid_mask]
+        base_loss = getattr(eval_mod.loss_fn, "global_loss", eval_mod.loss_fn)
+
+        scale = torch.clamp(
+            base_loss.logit_scale.detach().float(),
+            min=math.log(1e-3),
+            max=base_loss.max_scale,
+        ).exp().to(valid_sim.device)
+
+        if hasattr(base_loss, "logit_bias"):
+            bias = base_loss.logit_bias.detach().float().to(valid_sim.device)
+            cls_logits = scale * valid_sim + bias
+            one_hot = F.one_hot(valid_targets, num_classes=valid_sim.size(1)).to(cls_logits.dtype)
+            loss_sum = F.binary_cross_entropy_with_logits(cls_logits, one_hot, reduction="sum").item()
+        else:
+            cls_logits = scale * valid_sim
+            loss_sum = F.cross_entropy(cls_logits, valid_targets, reduction="sum").item()
+
+        return float(loss_sum), int(valid_targets.numel())
+
     @torch.no_grad()
     def evaluate(
         self, 
@@ -135,6 +166,8 @@ class Evaluator:
         collected_retrieval = 0
         total_val_loss = 0.0
         val_batches = 0
+        total_cls_loss = 0.0
+        cls_samples = 0
 
         with self.autocast_ctx:
             for batch in progress(dataloader, desc=desc, leave=True):
@@ -146,7 +179,7 @@ class Evaluator:
                 ie_norm = F.normalize(ie.float(), dim=-1)
                 te_norm = F.normalize(te.float(), dim=-1)
 
-                batch_loss = eval_mod.loss_fn(ie, te, labels=batch["label"])
+                batch_loss = eval_mod.loss_fn(ie, te, labels=None)
                 total_val_loss += batch_loss.detach().float().item()
                 val_batches += 1
 
@@ -154,7 +187,16 @@ class Evaluator:
                     logits = ie_norm @ proto.t()  # [B, C]
                     preds = logits.argmax(dim=-1).cpu().numpy().tolist()
                     y_pred_list.extend(preds)
-                    y_true_list.extend([alias_to_idx.get(lbl, -1) for lbl in batch["label"]])       # 兼容负样本 -1
+                    batch_targets = [alias_to_idx.get(lbl, -1) for lbl in batch["label"]]
+                    y_true_list.extend(batch_targets)       # 兼容负样本 -1
+
+                    cls_sum, cls_cnt = self._compute_class_loss_sum(
+                        eval_mod,
+                        logits,
+                        torch.tensor(batch_targets, device=logits.device, dtype=torch.long),
+                    )
+                    total_cls_loss += cls_sum
+                    cls_samples += cls_cnt
 
                 if collected_retrieval < self.max_retrieval_samples:
                     valid_mask = [
@@ -173,7 +215,9 @@ class Evaluator:
         self.y_true = y_true_list
         self.y_pred = y_pred_list
         metrics: Dict[str, float] = {}
-        metrics["loss"] = round(total_val_loss / max(1, val_batches), 4)
+        metrics["val_instance_loss"] = round(total_val_loss / max(1, val_batches), 4)
+        if cls_samples > 0:
+            metrics["val_class_loss"] = round(total_cls_loss / cls_samples, 4)
 
         # 计算零样本分类宏平均与混淆矩阵 (纯标量计算，内存消耗忽略不计)
         if y_true_list:

@@ -539,7 +539,7 @@ class BaseDualTowerModel(LightningModule, ABC):
 
     def validation_step(self, batch, batch_idx):
         loss = self.base_step(batch)
-        self.log("val/loss", loss, prog_bar=True, sync_dist=True, batch_size=batch["image"].size(0))
+        self.log("loss/val_instance", loss, prog_bar=True, sync_dist=True, batch_size=batch["image"].size(0))
         return loss
 
     def on_train_batch_end(self, outputs, batch, batch_idx):

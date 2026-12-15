@@ -330,18 +330,24 @@ class TaxonomyClasses:
 
 
 @dataclass
+class SamplerConfig:
+    class_balance: float = 0.0                   # [0.0 ~ 1.0] 0=自然分布(纯shuffle); 越大越均衡且越排斥batch内同类重复
+    confusion_json: Optional[str] = None
+    hard_prob: float = 0.0
+
+
+@dataclass
 class DataConfig:
     root: str = "/home/syk/pest_cls_dataset"
     images: str = "captions/multimodal.lmdb"
     train: str = "captions/train_captions.json"
     val: str = "captions/val_captions.json"
     class_map_csv: str = "captions/pest_filted.csv"
-    confusion_json: Optional[str] = None
-    hard_prob: float = 0.0
     anchors_yaml: str = "captions/anchors.yaml"
     caption_sample: str = "random"
     val_caption_sample: str = "first"
     consistency_ratio: float = 0.0
+    sampler: SamplerConfig = field(default_factory=SamplerConfig)
     augment: AugmentConfig = field(default_factory=AugmentConfig)
 
     @staticmethod
