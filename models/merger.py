@@ -105,6 +105,16 @@ def merge_lora_weights(cfg: MergeConfig) -> Path:
         k.replace("_orig_mod.", ""): v.detach().cpu().contiguous()
         for k, v in model_module.model.state_dict().items()
     }
+    if getattr(model_module, "vision_neck", None) is not None:
+        merged_sd.update({
+            f"vision_neck.{k}": v.detach().cpu().contiguous()
+            for k, v in model_module.vision_neck.state_dict().items()
+        })
+    if getattr(model_module, "metric_head", None) is not None:
+        merged_sd.update({
+            f"metric_head.{k}": v.detach().cpu().contiguous()
+            for k, v in model_module.metric_head.state_dict().items()
+        })
 
     scalars = _extract_loss_scalars(model_module)
     for k, v in scalars.items():
@@ -115,10 +125,12 @@ def merge_lora_weights(cfg: MergeConfig) -> Path:
 
         merged_sd[k] = v_contig
 
+    mh = getattr(model_module, "metric_head", None)
     meta = {
         "model": "dual_tower_merged",
         "arch": model_cfg.arch.lower(),
         "use_lora": "false",
+        "num_classes": str(mh.num_classes) if mh is not None else "0",
         "time": dt.datetime.now().isoformat(),
     }
 

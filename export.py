@@ -317,16 +317,26 @@ class VisionDeployWrapper(BaseDeployWrapper):
         scale: float = 1.0,
         bias: Optional[float] = None,
         activation: str = "none",
+        num_subcenters: int = 1,
     ):
         super().__init__()
         self.base_model = base_model
         self.is_classifier = class_prototypes is not None
         self.activation = activation
+        self.num_subcenters = 1
+        self.num_classes = 0
 
         if self.is_classifier:
-            num_classes, dim = class_prototypes.shape
-            fused_weight = class_prototypes.float() * float(scale)
-            self.classifier = nn.Linear(dim, num_classes, bias=(bias is not None))
+            if class_prototypes.dim() == 3:
+                self.num_classes, self.num_subcenters, dim = class_prototypes.shape
+                flat_protos = class_prototypes.reshape(self.num_classes * self.num_subcenters, dim)
+            else:
+                self.num_subcenters = max(1, int(num_subcenters))
+                total_rows, dim = class_prototypes.shape
+                self.num_classes = total_rows // self.num_subcenters
+                flat_protos = class_prototypes
+            fused_weight = flat_protos.float() * float(scale)
+            self.classifier = nn.Linear(dim, self.num_classes * self.num_subcenters, bias=(bias is not None))
             self.classifier.weight.data.copy_(fused_weight)
             if bias is not None:
                 self.classifier.bias.data.fill_(float(bias))
@@ -341,6 +351,8 @@ class VisionDeployWrapper(BaseDeployWrapper):
             return feats_norm
 
         logits = self.classifier(feats_norm)
+        if self.num_subcenters > 1:
+            logits = logits.view(-1, self.num_classes, self.num_subcenters).max(dim=-1).values
         if self.activation == "sigmoid":
             return torch.sigmoid(logits)
         elif self.activation == "softmax":
@@ -437,6 +449,7 @@ class DualTowerExporter:
         calib_dir: Optional[Union[str, Path]] = None,
         calib_num: int = 128,
         text_arg: Optional[str] = None,
+        head_mode: str = "auto",
     ):
         self.ckpt_path = Path(ckpt_path).resolve()
         self.output_dir = Path(output_dir).resolve()
@@ -447,6 +460,9 @@ class DualTowerExporter:
         self.calib_dir = Path(calib_dir).resolve() if calib_dir else None
         self.calib_num = calib_num
         self.text_arg = text_arg.strip() if text_arg else None
+        self.head_mode = head_mode.lower().strip()
+        if self.head_mode not in ("auto", "text", "subcenter"):
+            raise ValueError(f"非法 head_mode: '{self.head_mode}'，可选: auto / text / subcenter")
 
         if not self.ckpt_path.is_file():
             raise FileNotFoundError(f"权重文件不存在: {self.ckpt_path}")
@@ -600,10 +616,30 @@ class DualTowerExporter:
         return raw_scale, raw_bias, act_type
 
     def _export_closed_set_classifier(self, model: nn.Module) -> None:
-        candidate_texts = self._resolve_candidate_texts()
-        _log.info(f"[Export] 闭集分类模式: 固化文本候选数={len(candidate_texts)}")
-        prototypes = self._encode_text_prototypes(model, candidate_texts)
-        scale, bias, act_type = self._extract_loss_scalars(model)
+        metric_head = getattr(model, "metric_head", None)
+        use_subcenter = (
+            metric_head is not None
+            and self.text_arg in ("1", "close-set")
+            and self.head_mode in ("auto", "subcenter")
+        )
+        if self.head_mode == "subcenter" and not use_subcenter:
+            raise RuntimeError(
+                "head_mode='subcenter' 要求权重包含 metric_head 且 --text 为 '1' 或 'close-set'"
+            )
+
+        if use_subcenter:
+            prototypes = F.normalize(metric_head.sub_centers.detach().float().cpu(), dim=-1)
+            scale = float(metric_head.scale)
+            bias = None
+            act_type = "softmax"
+            _log.info(
+                f"[Export] 闭集 Sub-Center 模式: 类别数={prototypes.shape[0]}, 每类子原型={prototypes.shape[1]}"
+            )
+        else:
+            candidate_texts = self._resolve_candidate_texts()
+            _log.info(f"[Export] 闭集文本原型模式: 固化文本候选数={len(candidate_texts)}")
+            prototypes = self._encode_text_prototypes(model, candidate_texts)
+            scale, bias, act_type = self._extract_loss_scalars(model)
 
         deploy_vision = VisionDeployWrapper(
             model,
@@ -730,6 +766,12 @@ def build_export_parser() -> argparse.ArgumentParser:
         default=None,
         help="Classifier: 'close-set'(或'1')使用默认配置类目; txt文件路径为自定义类目; None为导出双塔",
     )
+    p.add_argument(
+        "--head_mode",
+        default="auto",
+        choices=["auto", "text", "subcenter"],
+        help="闭集分类头模式: auto(优先使用训练好的 subcenter), text(强制文本原型), subcenter(强制多子原型)",
+    )
     p.add_argument("--quant_mode", default=None, choices=["fp8", "fp4"], help="视觉塔 PTQ 量化模式")
     p.add_argument("--precision", default="fp16", choices=["fp16", "bf16", "fp32"], help="高精度回退格式")
     p.add_argument("--max_batch_size", type=int, default=32, help="动态 Profile 最大批次")
@@ -750,6 +792,7 @@ def main(argv: Optional[List[str]] = None):
         calib_dir=args.calib_dir,
         calib_num=args.calib_num,
         text_arg=args.text,
+        head_mode=args.head_mode,
     )
     exporter.export()
 

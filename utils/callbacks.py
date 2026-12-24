@@ -141,6 +141,7 @@ class EpochEvalCallback(pl.Callback):
                 loss_map = {
                     "val_instance_loss": "val_instance",
                     "val_class_loss": "val_class",
+                    "val_subcenter_loss": "val_subcenter",
                 }
                 for src_k, dst_k in loss_map.items():
                     if src_k in reg_metrics and isinstance(reg_metrics[src_k], (int, float)):

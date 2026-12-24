@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from pytorch_lightning import LightningModule
 from transformers import AutoModel, AutoModelForCausalLM, AutoProcessor, AutoTokenizer, BitsAndBytesConfig
 
+from models.finegrained import DiscriminativeMetricHead, FineGrainedPartNeck
 from models.loss import build_loss
 from models.optimizer import build_optimizer, build_scheduler
 from utils.config import Config, LoRAConfig as LoraSettingConfig, ModelConfig, TrainConfig, resolve_device
@@ -85,6 +86,7 @@ class BaseDualTowerModel(LightningModule, ABC):
         if model_cfg.compile:
             self._setup_compile()
 
+        self._build_finegrained_modules()
         self.loss_fn = build_loss(model_cfg)
         if hasattr(self.loss_fn, "sync_from_model_params"):
             self.loss_fn.sync_from_model_params(self.model)
@@ -138,13 +140,36 @@ class BaseDualTowerModel(LightningModule, ABC):
     def text_tower(self) -> nn.Module:
         return self.get_text_tower()
 
+    @staticmethod
+    def _unwrap_peft(tower: nn.Module) -> nn.Module:
+        """剥离 LoRA/PEFT 与 torch.compile 包装，获取底层原生塔对象"""
+        if isinstance(tower, peft.PeftModel):
+            return tower.base_model.model
+        return getattr(tower, "_orig_mod", tower)
+
+    @property
+    def raw_vision_tower(self) -> nn.Module:
+        """剥离 LoRA/PEFT 包装，直接获取底层原生视觉塔对象"""
+        return self._unwrap_peft(self.vision_tower)
+
     @property
     def raw_text_tower(self) -> nn.Module:
         """剥离 LoRA/PEFT 包装，直接获取底层原生文本塔对象"""
-        tt = self.text_tower
-        if hasattr(tt, "base_model"):
-            tt = getattr(tt.base_model, "model", tt.base_model)
-        return tt
+        return self._unwrap_peft(self.text_tower)
+
+    @property
+    def vision_prefix_tokens(self) -> int:
+        return 0
+
+    @abstractmethod
+    def get_vision_blocks(self) -> nn.ModuleList:
+        """返回视觉主干 Transformer Block 列表"""
+        pass
+
+    @abstractmethod
+    def get_vision_dims(self) -> Tuple[int, int]:
+        """返回 (patch_dim, embed_dim)"""
+        pass
 
     @abstractmethod
     def _build_backbone(self) -> Tuple[nn.Module, Any]:
@@ -391,8 +416,142 @@ class BaseDualTowerModel(LightningModule, ABC):
             return dict(encoded)
         raise RuntimeError("未找到可用的 Processor")
 
+    def _create_metric_head(self, num_classes: int, embed_dim: int) -> DiscriminativeMetricHead:
+        mh_cfg = self.model_cfg.metric_head
+        head = DiscriminativeMetricHead(
+            num_classes=num_classes,
+            embed_dim=embed_dim,
+            num_subcenters=mh_cfg.num_subcenters,
+            scale=mh_cfg.scale,
+        )
+        if self.train_cfg.freeze_mode == "both":
+            head.requires_grad_(False)
+            head.eval()
+        return head
+
+    def _build_finegrained_modules(self) -> None:
+        self._last_neck_aux: Optional[Dict[str, torch.Tensor]] = None
+        self._metric_head_loaded: bool = False
+        self._pending_taxonomy = None
+        self._alias_to_idx: Dict[str, int] = {
+            str(c).strip().lower(): i for i, c in enumerate(self.classes)
+        }
+
+        patch_dim, embed_dim = self.get_vision_dims()
+        vn_cfg = self.model_cfg.vision_neck
+        if vn_cfg and vn_cfg.enabled:
+            self.vision_neck = FineGrainedPartNeck(
+                patch_dim=patch_dim,
+                embed_dim=embed_dim,
+                num_layers=vn_cfg.num_layers,
+                num_parts=vn_cfg.num_parts,
+                num_heads=vn_cfg.num_heads,
+                num_decoder_layers=vn_cfg.num_decoder_layers,
+                mlp_ratio=vn_cfg.mlp_ratio,
+                dropout=vn_cfg.dropout,
+            )
+            if self.train_cfg.freeze_mode == "both":
+                self.vision_neck.requires_grad_(False)
+                self.vision_neck.eval()
+            _log.info(
+                f"[{self.arch.upper()}] 启用 FineGrainedPartNeck "
+                f"(layers={vn_cfg.num_layers}, parts={vn_cfg.num_parts}, dim={patch_dim}->{embed_dim})"
+            )
+        else:
+            self.vision_neck = None
+
+        mh_cfg = self.model_cfg.metric_head
+        if mh_cfg and mh_cfg.enabled and len(self.classes) > 0:
+            self.metric_head = self._create_metric_head(len(self.classes), embed_dim)
+            _log.info(
+                f"[{self.arch.upper()}] 启用 DiscriminativeMetricHead "
+                f"(classes={len(self.classes)}, subcenters={mh_cfg.num_subcenters}, margin={mh_cfg.margin})"
+            )
+        else:
+            self.metric_head = None
+
+    @torch.no_grad()
+    def init_metric_head_from_taxonomy(self, taxonomy) -> None:
+        if (
+            self.metric_head is None
+            or not self.model_cfg.metric_head.init_from_text
+            or self._metric_head_loaded
+            or taxonomy is None
+            or not getattr(taxonomy, "latins", None)
+        ):
+            return
+        tmpl = self.model_cfg.eval.prompt_template or "A photo of a {latin}, belonging to family {family}, order {order}."
+        prompts = taxonomy.format_prompts(tmpl)
+        if len(prompts) != self.metric_head.num_classes:
+            _log.warning(
+                f"[MetricHead] taxonomy 类别数 ({len(prompts)}) 与 metric_head ({self.metric_head.num_classes}) 不一致，跳过文本初始化"
+            )
+            return
+
+        was_training = self.training
+        self.eval()
+        text_dev = next(self.text_tower.parameters()).device
+        is_zero = (
+            not torch.distributed.is_available()
+            or not torch.distributed.is_initialized()
+            or torch.distributed.get_rank() == 0
+        )
+        if is_zero:
+            _log.info(f"[MetricHead] 正在编码 {len(prompts)} 个类别文本原型初始化子原型 (device={text_dev})...")
+        feats = []
+        for i in range(0, len(prompts), 64):
+            tok = self.tokenize_text(prompts[i : i + 64])
+            tok = {k: v.to(text_dev) for k, v in tok.items()}
+            emb = self.get_text_embedding(tok, to_float32=True, return_dense=False)
+            feats.append(F.normalize(emb, dim=-1).cpu())
+        prototypes = torch.cat(feats, dim=0)
+        self.metric_head.init_from_prototypes(prototypes)
+        if self.ema_shadow is not None and "metric_head.sub_centers" in self.ema_shadow:
+            self.ema_shadow["metric_head.sub_centers"] = self.metric_head.sub_centers.detach().clone()
+        self._metric_head_loaded = True
+        if was_training:
+            self.train()
+        if is_zero:
+            _log.info(
+                f"[MetricHead] 已用文本原型初始化 {self.metric_head.num_classes}x{self.metric_head.num_subcenters} 子原型 (device={text_dev})"
+            )
+
+    def on_fit_start(self) -> None:
+        if self._pending_taxonomy is not None:
+            tax = self._pending_taxonomy
+            self._pending_taxonomy = None
+            self.init_metric_head_from_taxonomy(tax)
+
     def get_vision_embedding(self, pixel_values: torch.Tensor, to_float32: bool = True, return_dense: bool = False):
-        feats, patch_feats = self.encode_vision(pixel_values)
+        if self.vision_neck is not None:
+            blocks = self.get_vision_blocks()
+            num_layers = min(self.vision_neck.num_layers, len(blocks))
+            target_indices = list(range(len(blocks) - num_layers, len(blocks)))
+            captured: Dict[int, torch.Tensor] = {}
+            hooks = []
+            for idx in target_indices:
+                def _make_hook(layer_idx: int):
+                    def _hook(_mod, _inp, out):
+                        captured[layer_idx] = out[0] if isinstance(out, (tuple, list)) else out
+                    return _hook
+                hooks.append(blocks[idx].register_forward_hook(_make_hook(idx)))
+            try:
+                feats, patch_feats = self.encode_vision(pixel_values)
+            finally:
+                for h in hooks:
+                    h.remove()
+
+            prefix = self.vision_prefix_tokens
+            layer_tokens = [
+                captured[i][:, prefix:, :] if prefix > 0 else captured[i]
+                for i in target_indices
+            ]
+            feats, neck_aux = self.vision_neck(feats, layer_tokens)
+            if self.training and torch.is_grad_enabled():
+                self._last_neck_aux = neck_aux
+        else:
+            feats, patch_feats = self.encode_vision(pixel_values)
+
         if to_float32:
             feats = feats.float()
             patch_feats = patch_feats.float() if patch_feats is not None else None
@@ -500,25 +659,37 @@ class BaseDualTowerModel(LightningModule, ABC):
         return mixed_images, deg_idx, e_clean
 
     def base_step(self, batch, return_losses: bool = False):
+        self._last_neck_aux = None
         images = batch["image"]
         text_inputs = {k: v.to(self.device) for k, v in self.tokenize_text(batch["text"]).items()}
 
         vis_images, deg_idx, e_clean = self._prepare_consistency_view(images, batch)
         img_emb = self.get_vision_embedding(vis_images, to_float32=False, return_dense=False)
         txt_emb = self.get_text_embedding(text_inputs, to_float32=False, return_dense=False)
-        contrast_loss = self.loss_fn(img_emb, txt_emb, labels=batch.get("label", None))
 
-        cons_loss = None
-        total_loss = contrast_loss
+        aux: Dict[str, Any] = {}
         if e_clean is not None and deg_idx is not None:
-            e_deg = F.normalize(img_emb[deg_idx].float(), dim=-1)
-            cons_loss = (1.0 - (e_deg * e_clean).sum(dim=-1)).mean()
-            total_loss = contrast_loss + float(self.model_cfg.loss.consistency_lambda) * cons_loss
+            aux["deg_emb"] = img_emb[deg_idx]
+            aux["clean_emb"] = e_clean
 
-        return (total_loss, contrast_loss, cons_loss) if return_losses else total_loss
+        if self._last_neck_aux:
+            aux.update(self._last_neck_aux)
+        self._last_neck_aux = None
+
+        labels = batch.get("label", None)
+        if self.metric_head is not None and self.training and labels is not None:
+            aux["metric_cos"] = self.metric_head(img_emb)
+            aux["metric_targets"] = torch.tensor(
+                [self._alias_to_idx.get(str(lbl).strip().lower(), -1) for lbl in labels],
+                device=img_emb.device,
+                dtype=torch.long,
+            )
+            aux["sub_centers"] = self.metric_head.sub_centers
+
+        return self.loss_fn(img_emb, txt_emb, labels=labels, aux=aux, return_dict=return_losses)
 
     def training_step(self, batch, batch_idx):
-        loss, contrast_loss, cons_loss = self.base_step(batch, return_losses=True)
+        loss, loss_dict = self.base_step(batch, return_losses=True)
         if torch.isfinite(loss):
             self._log_total += 1
             self._log_train_loss += loss.detach().float().item()
@@ -532,9 +703,9 @@ class BaseDualTowerModel(LightningModule, ABC):
         bs = batch["image"].size(0)
         self.log("train/loss", loss, prog_bar=True, sync_dist=True, batch_size=bs)
         self.log("loss/total", loss, prog_bar=False, sync_dist=True, batch_size=bs)
-        self.log("loss/contrastive", contrast_loss, prog_bar=False, sync_dist=True, batch_size=bs)
-        if cons_loss is not None:
-            self.log("loss/consistency", cons_loss, prog_bar=False, sync_dist=True, batch_size=bs)
+        for name, val in loss_dict.items():
+            if val is not None:
+                self.log(f"loss/{name}", val, prog_bar=False, sync_dist=True, batch_size=bs)
         return loss
 
     def validation_step(self, batch, batch_idx):
@@ -559,6 +730,10 @@ class BaseDualTowerModel(LightningModule, ABC):
             sd = {k.replace("_orig_mod.", ""): v.cpu().contiguous() for k, v in self.model.state_dict().items()}
 
         sd.update({f"loss_fn.{k}": v.cpu().contiguous() for k, v in self.loss_fn.state_dict().items()})
+        if self.vision_neck is not None:
+            sd.update({f"vision_neck.{k}": v.cpu().contiguous() for k, v in self.vision_neck.state_dict().items()})
+        if self.metric_head is not None:
+            sd.update({f"metric_head.{k}": v.cpu().contiguous() for k, v in self.metric_head.state_dict().items()})
         return sd
 
     def _pack_ema(self) -> Dict[str, torch.Tensor]:
@@ -613,6 +788,7 @@ class BaseDualTowerModel(LightningModule, ABC):
             "time": dt.datetime.now().isoformat(),
             "use_lora": str(self.model_cfg.use_lora),
             "max_text_length": str(self.max_text_length),
+            "num_classes": str(self.metric_head.num_classes) if self.metric_head is not None else "0",
             "optimizer": "present" if save_optimizer else "none",
             "scheduler": "present" if save_optimizer else "none",
             "train_config": json.dumps(train_config, ensure_ascii=False),
@@ -676,7 +852,7 @@ class BaseDualTowerModel(LightningModule, ABC):
                 )
 
             model_state = self.model.state_dict()
-            skip_prefixes = ("optimizer.", "scheduler.", "loss_fn.", "ema.")
+            skip_prefixes = ("optimizer.", "scheduler.", "loss_fn.", "ema.", "vision_neck.", "metric_head.")
             clean_sd = {}
             unmatched = []
             for k in keys:
@@ -735,7 +911,7 @@ class BaseDualTowerModel(LightningModule, ABC):
         )
         if not skip_model_reload:
             model_state = self.model.state_dict()
-            skip_prefixes = ("optimizer.", "scheduler.", "loss_fn.", "ema.")
+            skip_prefixes = ("optimizer.", "scheduler.", "loss_fn.", "ema.", "vision_neck.", "metric_head.")
             clean_sd = {}
             unmatched = []
             for k in keys:
@@ -765,6 +941,41 @@ class BaseDualTowerModel(LightningModule, ABC):
             self.loss_fn.load_state_dict(loss_sd, strict=False)
         elif hasattr(self.loss_fn, "sync_from_model_params"):
             self.loss_fn.sync_from_model_params(self.model)
+
+        if self.vision_neck is not None:
+            vn_state = self.vision_neck.state_dict()
+            vn_sd = {
+                k[12:]: self._align_shape(f.get_tensor(k), vn_state[k[12:]])
+                for k in keys
+                if k.startswith("vision_neck.") and k[12:] in vn_state
+            }
+            if vn_sd:
+                self.vision_neck.load_state_dict(vn_sd, strict=False)
+                _log.info(f"[Load] vision_neck 权重已载入: 命中 {len(vn_sd)}/{len(vn_state)} 个张量")
+
+        if self.model_cfg.metric_head.enabled and self.metric_head is None and "metric_head.sub_centers" in keys:
+            sc_shape = f.get_tensor("metric_head.sub_centers").shape
+            if len(sc_shape) == 3:
+                _, embed_dim = self.get_vision_dims()
+                target_dev = next(self.vision_tower.parameters()).device
+                self.metric_head = self._create_metric_head(int(sc_shape[0]), embed_dim).to(target_dev)
+
+        if self.metric_head is not None:
+            mh_state = self.metric_head.state_dict()
+            mh_sd = {}
+            for k in keys:
+                if k.startswith("metric_head.") and k[12:] in mh_state:
+                    t = self._align_shape(f.get_tensor(k), mh_state[k[12:]])
+                    if t.shape == mh_state[k[12:]].shape:
+                        mh_sd[k[12:]] = t
+                    else:
+                        _log.warning(
+                            f"[Load] metric_head.{k[12:]} 形状不匹配: ckpt={tuple(t.shape)} vs model={tuple(mh_state[k[12:]].shape)}，已跳过"
+                        )
+            if mh_sd:
+                self.metric_head.load_state_dict(mh_sd, strict=False)
+                self._metric_head_loaded = True
+                _log.info(f"[Load] metric_head 权重已载入: 命中 {len(mh_sd)}/{len(mh_state)} 个张量")
 
     def _unpack_ema(self, f, keys: List[str]):
         if self.ema_shadow is None:
@@ -832,9 +1043,16 @@ class Siglip(BaseDualTowerModel):
     def set_text_tower(self, module: nn.Module): self.model.text_model = module
 
     def get_num_blocks(self) -> Tuple[int, int]:
-        vt = self.vision_tower.base_model.model if hasattr(self.vision_tower, "base_model") else self.vision_tower
-        tt = self.text_tower.base_model.model if hasattr(self.text_tower, "base_model") else self.text_tower
+        vt = self.raw_vision_tower
+        tt = self.raw_text_tower
         return len(vt.encoder.layers), len(tt.encoder.layers)
+
+    def get_vision_blocks(self) -> nn.ModuleList:
+        return self.raw_vision_tower.encoder.layers
+
+    def get_vision_dims(self) -> Tuple[int, int]:
+        dim = int(self.raw_vision_tower.config.hidden_size)
+        return dim, dim
 
     def _build_backbone(self):
         q_cfg = self._get_quantization_config()
@@ -885,9 +1103,21 @@ class TIPsv2(BaseDualTowerModel):
     def set_text_tower(self, module: nn.Module): self.model.text_encoder = module
 
     def get_num_blocks(self) -> Tuple[int, int]:
-        vt = self.vision_tower.base_model.model if hasattr(self.vision_tower, "base_model") else self.vision_tower
-        tt = self.text_tower.base_model.model if hasattr(self.text_tower, "base_model") else self.text_tower
+        vt = self.raw_vision_tower
+        tt = self.raw_text_tower
         return len(vt.blocks), len(tt.transformer.resblocks)
+
+    @property
+    def vision_prefix_tokens(self) -> int:
+        return 1 + int(getattr(self.raw_vision_tower, "num_register_tokens", 0))
+
+    def get_vision_blocks(self) -> nn.ModuleList:
+        return self.raw_vision_tower.blocks
+
+    def get_vision_dims(self) -> Tuple[int, int]:
+        raw_vt = self.raw_vision_tower
+        dim = int(getattr(raw_vt, "embed_dim", None) or self.model.config.vision_config.hidden_size)
+        return dim, dim
 
     def _build_backbone(self):
         q_cfg = self._get_quantization_config()
@@ -980,9 +1210,16 @@ class FGClip(BaseDualTowerModel):
     def set_text_tower(self, module: nn.Module): self.model.text_model = module
 
     def get_num_blocks(self) -> Tuple[int, int]:
-        vt = self.vision_tower.base_model.model if hasattr(self.vision_tower, "base_model") else self.vision_tower
-        tt = self.text_tower.base_model.model if hasattr(self.text_tower, "base_model") else self.text_tower
+        vt = self.raw_vision_tower
+        tt = self.raw_text_tower
         return len(vt.encoder.layers), len(tt.encoder.layers)
+
+    def get_vision_blocks(self) -> nn.ModuleList:
+        return self.raw_vision_tower.encoder.layers
+
+    def get_vision_dims(self) -> Tuple[int, int]:
+        dim = int(self.raw_vision_tower.config.hidden_size)
+        return dim, dim
 
     def customize_text_length(self, target_length: int):
         """支持任意文本长度配置 (涵盖短文本 64、原生 196 及超长外推插值)"""
@@ -1114,9 +1351,23 @@ class BioClip2(BaseDualTowerModel):
     def set_text_tower(self, module: nn.Module): self.model.text_model = module
 
     def get_num_blocks(self) -> Tuple[int, int]:
-        vt = self._unwrap_peft(self.vision_tower)
-        tt = self._unwrap_peft(self.text_tower)
+        vt = self.raw_vision_tower
+        tt = self.raw_text_tower
         return len(vt.encoder.layers), len(tt.encoder.layers)
+
+    @property
+    def vision_prefix_tokens(self) -> int:
+        return 1
+
+    def get_vision_blocks(self) -> nn.ModuleList:
+        return self.raw_vision_tower.encoder.layers
+
+    def get_vision_dims(self) -> Tuple[int, int]:
+        raw_vt = self.raw_vision_tower
+        patch_dim = int(raw_vt.config.hidden_size)
+        proj_dim = getattr(raw_vt.config, "projection_dim", None)
+        embed_dim = int(proj_dim if proj_dim is not None else raw_vt.head.out_features)
+        return patch_dim, embed_dim
 
     def _build_backbone(self):
         q_cfg = self._get_quantization_config()
@@ -1139,13 +1390,6 @@ class BioClip2(BaseDualTowerModel):
         tok = getattr(p, "tokenizer", p)
         tok.pad_token_id = 0
         return m, p
-
-    @staticmethod
-    def _unwrap_peft(tower: nn.Module) -> nn.Module:
-        """规避 PreTrainedModel.base_model 同名属性冲突"""
-        if isinstance(tower, peft.PeftModel):
-            return tower.base_model.model
-        return getattr(tower, "_orig_mod", tower)
 
     def get_default_text_length(self) -> int:
         return getattr(self.model.config.text_config, "max_position_embeddings", 77)

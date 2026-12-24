@@ -16,7 +16,7 @@ max_text_length: 196                                     # [64, {...}, 196]
 text_padding: max_length                                 # [max_length, longest, false]
 
 # ------------------------- 优化器 ---------------------------
-lr: 0.00005                                                 # 峰值学习率(warmup 结束后的起点)
+lr: 0.00008                                                 # 峰值学习率(warmup 结束后的起点)
 min_lr: 0.00000001                                          # 余弦/线性退火的下界
 optimizer:
   enable: AdamW                                              # ["AdamW", "MuSGD"]
@@ -84,9 +84,31 @@ lora:
 
 # ------------------------- 验证/评估 ------------------------
 eval:
-  save_metric: "zeroshot_f1"                                  # 用于挑选 best 的指标名(由 Evaluator 产出)
+  save_metric: "zeroshot_f1"                                  # 用于挑选 best 的指标名(由 Evaluator 产出; 可选 subcenter_f1)
   save_metric_mode: "max"                                     # ["max", "min"]
   retrieval_topk: [1, 5]
   zeroshot: true                                              # 开启闭集零样本分类 + 混淆矩阵
   prompt_template: "A photo of {latin}, a {anchor} belonging to family {family}, order {order}."
   batch_size: null                                            # null 则复用训练 batch_size
+
+# ------------------------- 细粒度视觉 Neck ------------------
+vision_neck:
+  enabled: true                                              # 开启后启用多层融合 + 前景加权 + 多部件 Cross-Attention
+  num_layers: 4                                               # 融合视觉塔最后 N 层空间 patch
+  num_parts: 8                                                # 可学习部件 Query 数量
+  num_heads: 8                                                # 注意力头数
+  num_decoder_layers: 2                                       # 部件解码层数
+  mlp_ratio: 2.0
+  dropout: 0.1
+  diversity_lambda: 0.05                                      # 部件注意力正交多样性正则权重
+
+# ------------------------- 相似类判别头 ---------------------
+metric_head:
+  enabled: true                                              # 开启全类 Sub-Center CosFace + 高相似原型排斥
+  num_subcenters: 3                                           # 每类子原型数
+  scale: 30.0
+  margin: 0.20
+  metric_lambda: 0.5                                          # 全类判别损失权重
+  sep_threshold: 0.75                                         # 触发原型排斥惩罚的相似度阈值
+  sep_lambda: 0.2                                             # 原型排斥损失权重
+  init_from_text: true                                        # 训练前用文本原型初始化子原型

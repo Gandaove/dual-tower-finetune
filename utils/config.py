@@ -84,6 +84,30 @@ class EvalConfig:
 
 
 @dataclass
+class VisionNeckConfig:
+    enabled: bool = False
+    num_layers: int = 4
+    num_parts: int = 8
+    num_heads: int = 8
+    num_decoder_layers: int = 2
+    mlp_ratio: float = 2.0
+    dropout: float = 0.1
+    diversity_lambda: float = 0.05
+
+
+@dataclass
+class MetricHeadConfig:
+    enabled: bool = False
+    num_subcenters: int = 3
+    scale: float = 30.0
+    margin: float = 0.20
+    metric_lambda: float = 0.5
+    sep_threshold: float = 0.75
+    sep_lambda: float = 0.2
+    init_from_text: bool = True
+
+
+@dataclass
 class ModelConfig:
     arch: str = "siglip2"                        # ["siglip2","tipsv2"]
     pretrained_path: str = "./huggingface_models/siglip2-base-patch16-224"
@@ -105,6 +129,8 @@ class ModelConfig:
     use_lora: bool = True
     lora: LoRAConfig = field(default_factory=LoRAConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
+    vision_neck: VisionNeckConfig = field(default_factory=VisionNeckConfig)
+    metric_head: MetricHeadConfig = field(default_factory=MetricHeadConfig)
 
     @staticmethod
     def from_dict(d: dict) -> "ModelConfig":

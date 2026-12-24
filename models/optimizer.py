@@ -55,10 +55,12 @@ def is_decay_excluded(name: str) -> bool:
 
 
 def _is_head_param(name: str) -> bool:
-    """匹配 Logit 标量以及3类模型的所有池化头与文本头"""
+    """匹配 Logit 标量以及所有池化头、文本头、细粒度 Neck 与判别头"""
     return (
         "logit_scale" in name
         or "logit_bias" in name
+        or "vision_neck." in name        # FineGrainedPartNeck
+        or "metric_head." in name        # DiscriminativeMetricHead
         or "dense_feature_head" in name   # FG-CLIP2
         or "longtext_head" in name        # FG-CLIP2
         or "boxtext_head" in name         # FG-CLIP2

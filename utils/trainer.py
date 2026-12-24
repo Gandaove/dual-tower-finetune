@@ -73,10 +73,14 @@ class Trainer:
         self.model.loss_fn.set_positive_alias(self.dm.taxonomy.pos_cnames)
 
         self._init_checkpoint_meta()
+        # 延迟至 on_fit_start（模型已迁入 GPU 后）再编码文本原型初始化 metric_head
+        self.model._pending_taxonomy = self.dm.taxonomy
 
         # CSV 记录字段 (覆盖 regular 与 ema 双轨指标)
         ks = cfg.model.eval.retrieval_topk or [1]
         base_keys = [f"i2t_R@{k}" for k in ks] + [f"t2i_R@{k}" for k in ks] + ["zeroshot_f1", "zeroshot_acc"]
+        if cfg.model.metric_head.enabled:
+            base_keys.extend(["subcenter_f1", "subcenter_acc"])
         reg_fields = [f"val/{k}" for k in base_keys]
         ema_fields = [f"val_ema/{k}" for k in base_keys]
         fields = ["epoch", "lr", "train_loss", "best_source"] + reg_fields + ema_fields

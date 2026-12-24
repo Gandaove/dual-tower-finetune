@@ -43,7 +43,7 @@ augment:
     percent: 0.12                           # 平移比例
     scale: [0.9, 1.1]
     shear: 10
-    prob: 0.3
+    prob: 0.4
   perspective:
     scale: [0.0005, 0.001]
     prob: 0.15
@@ -62,7 +62,7 @@ augment:
     max_holes: 4
   degrade:
     enabled: true
-    prob: 0.4                               # SomeOf 画质退化增强组触发概率
+    prob: 0.55                               # SomeOf 画质退化增强组触发概率
     num_ops: 2                              # 每次联合抽样执行的退化算子数量
     jpeg_quality: [35, 95]                  # JPEG 压缩质量区间
     downscale: [0.35, 0.85]                 # 重采样降尺度比例区间

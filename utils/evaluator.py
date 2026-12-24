@@ -160,6 +160,12 @@ class Evaluator:
         alias_to_idx = self.taxonomy.alias_to_idx
         y_true_list: List[int] = []
         y_pred_list: List[int] = []
+        sub_pred_list: List[int] = []
+
+        metric_head = getattr(eval_mod, "metric_head", None)
+        use_subcenter = bool(
+            metric_head is not None and metric_head.num_classes == len(self.taxonomy.cnames)
+        )
 
         retrieval_imgs = []
         retrieval_txts = []
@@ -168,6 +174,8 @@ class Evaluator:
         val_batches = 0
         total_cls_loss = 0.0
         cls_samples = 0
+        total_sub_loss = 0.0
+        sub_samples = 0
 
         with self.autocast_ctx:
             for batch in progress(dataloader, desc=desc, leave=True):
@@ -183,20 +191,32 @@ class Evaluator:
                 total_val_loss += batch_loss.detach().float().item()
                 val_batches += 1
 
+                batch_targets = [alias_to_idx.get(lbl, -1) for lbl in batch["label"]]
+                target_t = torch.tensor(batch_targets, device=ie_norm.device, dtype=torch.long)
+
                 if proto is not None:
                     logits = ie_norm @ proto.t()  # [B, C]
                     preds = logits.argmax(dim=-1).cpu().numpy().tolist()
                     y_pred_list.extend(preds)
-                    batch_targets = [alias_to_idx.get(lbl, -1) for lbl in batch["label"]]
                     y_true_list.extend(batch_targets)       # 兼容负样本 -1
 
-                    cls_sum, cls_cnt = self._compute_class_loss_sum(
-                        eval_mod,
-                        logits,
-                        torch.tensor(batch_targets, device=logits.device, dtype=torch.long),
-                    )
+                    cls_sum, cls_cnt = self._compute_class_loss_sum(eval_mod, logits, target_t)
                     total_cls_loss += cls_sum
                     cls_samples += cls_cnt
+                elif use_subcenter:
+                    y_true_list.extend(batch_targets)
+
+                if use_subcenter:
+                    sub_logits = metric_head.infer_logits(ie_norm)
+                    sub_pred_list.extend(sub_logits.argmax(dim=-1).cpu().numpy().tolist())
+                    valid_sub = target_t >= 0
+                    if valid_sub.any():
+                        total_sub_loss += F.cross_entropy(
+                            metric_head.scale * sub_logits[valid_sub].float(),
+                            target_t[valid_sub],
+                            reduction="sum",
+                        ).item()
+                        sub_samples += int(valid_sub.sum().item())
 
                 if collected_retrieval < self.max_retrieval_samples:
                     valid_mask = [
@@ -212,32 +232,44 @@ class Evaluator:
                         retrieval_txts.append(valid_te[:remain].cpu())
                         collected_retrieval += min(len(valid_ie), remain)
 
+        prefer_sub = use_subcenter and self.eval_cfg.save_metric == "subcenter_f1"
         self.y_true = y_true_list
-        self.y_pred = y_pred_list
+        self.y_pred = sub_pred_list if prefer_sub else y_pred_list
         metrics: Dict[str, float] = {}
         metrics["val_instance_loss"] = round(total_val_loss / max(1, val_batches), 4)
         if cls_samples > 0:
             metrics["val_class_loss"] = round(total_cls_loss / cls_samples, 4)
+        if sub_samples > 0:
+            metrics["val_subcenter_loss"] = round(total_sub_loss / sub_samples, 4)
 
         # 计算零样本分类宏平均与混淆矩阵 (纯标量计算，内存消耗忽略不计)
         if y_true_list:
             y_true = np.array(y_true_list, dtype=np.int32)
-            y_pred = np.array(y_pred_list, dtype=np.int32)
-
             pos_labels = self.taxonomy.pos_indices
             pos_cnames = self.taxonomy.pos_cnames
-
-            metrics["zeroshot_f1"] = float(f1_score(
-                y_true, y_pred, labels=pos_labels, average="macro", zero_division=0
-            ))
-
             pos_mask = np.isin(y_true, pos_labels)
-            if pos_mask.any():
-                metrics["zeroshot_acc"] = float(accuracy_score(y_true[pos_mask], y_pred[pos_mask]))
 
-            cm = confusion_matrix(y_true, y_pred, labels=pos_labels)
-            true_pos_counts = np.array([(y_true == idx).sum() for idx in pos_labels], dtype=np.int64)
-            self.last_confusion = (cm, pos_cnames, true_pos_counts)
+            if y_pred_list:
+                y_pred = np.array(y_pred_list, dtype=np.int32)
+                metrics["zeroshot_f1"] = float(f1_score(
+                    y_true, y_pred, labels=pos_labels, average="macro", zero_division=0
+                ))
+                if pos_mask.any():
+                    metrics["zeroshot_acc"] = float(accuracy_score(y_true[pos_mask], y_pred[pos_mask]))
+
+            if use_subcenter and sub_pred_list:
+                sub_pred = np.array(sub_pred_list, dtype=np.int32)
+                metrics["subcenter_f1"] = float(f1_score(
+                    y_true, sub_pred, labels=pos_labels, average="macro", zero_division=0
+                ))
+                if pos_mask.any():
+                    metrics["subcenter_acc"] = float(accuracy_score(y_true[pos_mask], sub_pred[pos_mask]))
+
+            cm_pred = sub_pred if prefer_sub else (y_pred if y_pred_list else None)
+            if cm_pred is not None:
+                cm = confusion_matrix(y_true, cm_pred, labels=pos_labels)
+                true_pos_counts = np.array([(y_true == idx).sum() for idx in pos_labels], dtype=np.int64)
+                self.last_confusion = (cm, pos_cnames, true_pos_counts)
 
         # 分块计算跨模态检索指标
         if retrieval_imgs:
