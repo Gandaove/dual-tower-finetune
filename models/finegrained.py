@@ -190,7 +190,6 @@ class FineGrainedPartNeck(nn.Module):
         aux: Dict[str, torch.Tensor] = {}
         if self.training and last_attn is not None:
             aux["attn_weights"] = last_attn
-            aux["part_feats"] = normed_parts
         return out, aux
 
 

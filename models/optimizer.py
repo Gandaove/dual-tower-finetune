@@ -51,6 +51,9 @@ def is_decay_excluded(name: str) -> bool:
         or "position_embedding" in name_lower
         or "pos_embedder" in name_lower
         or "lora_magnitude_vector" in name_lower
+        or "sub_centers" in name_lower
+        or "layer_logits" in name_lower
+        or "part_queries" in name_lower
     )
 
 
@@ -109,7 +112,7 @@ def group_parameters(
     weight_decay = model_cfg.optimizer.weight_decay
     use_llrd = bool(layer_decay is not None and 0.0 < layer_decay < 1.0)
 
-    buckets: Dict[Tuple[float, float], List[torch.nn.Parameter]] = {}
+    buckets: Dict[Tuple[float, float, str], List[torch.nn.Parameter]] = {}
 
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -147,11 +150,11 @@ def group_parameters(
             lr = base_lr
             g_type = "trunk"
 
-        key = (round(lr, 12), round(decay, 8))
+        key = (round(lr, 12), round(decay, 8), g_type)
         buckets.setdefault(key, []).append(p)
 
     param_groups = []
-    for (lr, decay), params in buckets.items():
+    for (lr, decay, g_type), params in buckets.items():
         param_groups.append({
             "params": params,
             "lr": lr,

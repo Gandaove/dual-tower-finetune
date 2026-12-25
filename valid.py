@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
 import torch
+import torch.nn.functional as F
 
 from dataset.dataset import build_dual_tower_datamodule
 from models.dual_tower_multimodal import build_model as build_dual_tower_model
@@ -93,17 +94,26 @@ class StandaloneValidator:
             y_true = np.array(evaluator.y_true, dtype=np.int32)
             y_pred = np.array(evaluator.y_pred, dtype=np.int32)
 
-            json_out = self.output_dir / "confusion_intensity.json"
-            png_out = self.output_dir / "full_confusion_matrix.png"
+            if proto is None and getattr(model, "metric_head", None) is not None:
+                proto = F.normalize(
+                    F.normalize(model.metric_head.sub_centers.detach().float(), dim=-1).mean(dim=1),
+                    dim=-1,
+                )
 
-            evaluator.export_full_confusion_artifacts(
-                y_true=y_true,
-                y_pred=y_pred,
-                proto=proto,
-                out_json_path=json_out,
-                out_png_path=png_out,
-                alpha=0.7,
-            )
+            if proto is not None:
+                json_out = self.output_dir / "confusion_intensity.json"
+                png_out = self.output_dir / "full_confusion_matrix.png"
+
+                evaluator.export_full_confusion_artifacts(
+                    y_true=y_true,
+                    y_pred=y_pred,
+                    proto=proto,
+                    out_json_path=json_out,
+                    out_png_path=png_out,
+                    alpha=0.7,
+                )
+            else:
+                _log.warning("[Export] proto 为空且无 metric_head，跳过全量混淆强度矩阵导出")
 
         _log.info("==================== 验证指标结果 ====================")
         for k, v in metrics.items():
@@ -120,7 +130,7 @@ class StandaloneValidator:
             Evaluator.save_confusion_png(
                 evaluator.last_confusion, 
                 str(cm_path),
-                best_f1=metrics.get("zeroshot_f1", None)
+                best_f1=metrics.get(self.model_cfg.eval.save_metric, metrics.get("zeroshot_f1", None))
             )
             _log.info(f"[Export] 混淆矩阵已保存")
 

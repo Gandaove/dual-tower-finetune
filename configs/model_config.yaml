@@ -100,7 +100,7 @@ vision_neck:
   num_decoder_layers: 2                                       # 部件解码层数
   mlp_ratio: 2.0
   dropout: 0.1
-  diversity_lambda: 0.05                                      # 部件注意力正交多样性正则权重
+  diversity_lambda: 0.1                                      # 部件注意力正交多样性正则权重
 
 # ------------------------- 相似类判别头 ---------------------
 metric_head:

@@ -175,7 +175,7 @@ class EpochEvalCallback(pl.Callback):
 
                 if winner_cm is not None:
                     target_metrics = ema_metrics if winner_source == "ema" else reg_metrics
-                    current_best_f1 = target_metrics.get("zeroshot_f1", winner_score)
+                    current_best_f1 = target_metrics.get(metric_name, winner_score)
                     Evaluator.save_confusion_png(
                         winner_cm,
                         str(owner.out / "best-confusion-matrix.png"),

@@ -488,33 +488,35 @@ class BaseDualTowerModel(LightningModule, ABC):
             )
             return
 
-        was_training = self.training
+        prev_modes = {m: m.training for m in self.modules()}
         self.eval()
-        text_dev = next(self.text_tower.parameters()).device
-        is_zero = (
-            not torch.distributed.is_available()
-            or not torch.distributed.is_initialized()
-            or torch.distributed.get_rank() == 0
-        )
-        if is_zero:
-            _log.info(f"[MetricHead] 正在编码 {len(prompts)} 个类别文本原型初始化子原型 (device={text_dev})...")
-        feats = []
-        for i in range(0, len(prompts), 64):
-            tok = self.tokenize_text(prompts[i : i + 64])
-            tok = {k: v.to(text_dev) for k, v in tok.items()}
-            emb = self.get_text_embedding(tok, to_float32=True, return_dense=False)
-            feats.append(F.normalize(emb, dim=-1).cpu())
-        prototypes = torch.cat(feats, dim=0)
-        self.metric_head.init_from_prototypes(prototypes)
-        if self.ema_shadow is not None and "metric_head.sub_centers" in self.ema_shadow:
-            self.ema_shadow["metric_head.sub_centers"] = self.metric_head.sub_centers.detach().clone()
-        self._metric_head_loaded = True
-        if was_training:
-            self.train()
-        if is_zero:
-            _log.info(
-                f"[MetricHead] 已用文本原型初始化 {self.metric_head.num_classes}x{self.metric_head.num_subcenters} 子原型 (device={text_dev})"
+        try:
+            text_dev = next(self.text_tower.parameters()).device
+            is_zero = (
+                not torch.distributed.is_available()
+                or not torch.distributed.is_initialized()
+                or torch.distributed.get_rank() == 0
             )
+            if is_zero:
+                _log.info(f"[MetricHead] 正在编码 {len(prompts)} 个类别文本原型初始化子原型 (device={text_dev})...")
+            feats = []
+            for i in range(0, len(prompts), 64):
+                tok = self.tokenize_text(prompts[i : i + 64])
+                tok = {k: v.to(text_dev) for k, v in tok.items()}
+                emb = self.get_text_embedding(tok, to_float32=True, return_dense=False)
+                feats.append(F.normalize(emb, dim=-1).cpu())
+            prototypes = torch.cat(feats, dim=0)
+            self.metric_head.init_from_prototypes(prototypes)
+            if self.ema_shadow is not None and "metric_head.sub_centers" in self.ema_shadow:
+                self.ema_shadow["metric_head.sub_centers"] = self.metric_head.sub_centers.detach().clone()
+            self._metric_head_loaded = True
+            if is_zero:
+                _log.info(
+                    f"[MetricHead] 已用文本原型初始化 {self.metric_head.num_classes}x{self.metric_head.num_subcenters} 子原型 (device={text_dev})"
+                )
+        finally:
+            for m, mode in prev_modes.items():
+                m.train(mode)
 
     def on_fit_start(self) -> None:
         if self._pending_taxonomy is not None:
@@ -604,7 +606,13 @@ class BaseDualTowerModel(LightningModule, ABC):
             yield
             return
         backup = {name: p.data for name, p in self.named_parameters() if name in self.ema_shadow}
-        for name in backup: self.get_parameter(name).data = self.ema_shadow[name]
+        for name in backup:
+            p = self.get_parameter(name)
+            sp = self.ema_shadow[name]
+            if sp.device != p.device:
+                sp = sp.to(p.device)
+                self.ema_shadow[name] = sp
+            p.data = sp
         try: yield
         finally:
             for name, data in backup.items(): self.get_parameter(name).data = data
@@ -982,10 +990,17 @@ class BaseDualTowerModel(LightningModule, ABC):
             return
         ema_keys = [k for k in keys if k.startswith("ema.")]
         if ema_keys:
+            loaded = set()
             for k in ema_keys:
                 name = k[4:]
                 if name in self.ema_shadow:
                     self.ema_shadow[name].copy_(f.get_tensor(k).to(self.ema_shadow[name].device))
+                    loaded.add(name)
+            # 若检查点仅包含部分 ema.* 键（如旧检查点缺 neck/head），将缺失键对齐当前参数
+            if len(loaded) < len(self.ema_shadow):
+                for name, p in self.named_parameters():
+                    if name in self.ema_shadow and name not in loaded:
+                        self.ema_shadow[name].copy_(p.detach().to(self.ema_shadow[name].device))
             return
         # 若权重无独立 ema 字段（如加载 best 或预训练模型），直接对齐当前主干参数
         for name, p in self.named_parameters():
@@ -1163,6 +1178,8 @@ class TIPsv2(BaseDualTowerModel):
     def _enable_tipsv2_block_checkpointing(self):
         """针对 TIPSv2 非标双塔的纯原生算子级重算注入"""
         def _make_inputs_require_grad(module, input, output):
+            if not torch.is_grad_enabled():
+                return
             if isinstance(output, torch.Tensor):
                 output.requires_grad_(True)
             elif isinstance(output, (tuple, list)) and len(output) > 0 and isinstance(output[0], torch.Tensor):
@@ -1171,8 +1188,8 @@ class TIPsv2(BaseDualTowerModel):
         def _wrap_block_forward(block: nn.Module):
             old_forward = block.forward
             def custom_forward(*args, **kwargs):
-                # 仅在训练阶段激活重算，验证/推理阶段无感直通
-                if block.training:
+                # 仅在训练且启用梯度时激活重算，避免 no_grad 视图或验证阶段误触发重算
+                if block.training and torch.is_grad_enabled():
                     return torch.utils.checkpoint.checkpoint(
                         old_forward, *args, use_reentrant=False, **kwargs
                     )
@@ -1320,7 +1337,7 @@ class FGClip(BaseDualTowerModel):
     def encode_vision(self, pixel_values: torch.Tensor):
         vt = self.vision_tower if self.training else getattr(self.vision_tower, "_orig_mod", self.vision_tower)
         b, c, h, w = pixel_values.shape
-        raw_vt = getattr(vt, "base_model", vt)
+        raw_vt = self._unwrap_peft(vt)
         p = getattr(getattr(raw_vt, "config", None), "patch_size", 16)
         h_p, w_p = h // p, w // p
 

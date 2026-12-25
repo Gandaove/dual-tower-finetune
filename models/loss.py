@@ -230,7 +230,7 @@ class ConsistencyLoss(nn.Module):
 
 
 class PartDiversityLoss(nn.Module):
-    """部件空间注意力图与部件输出特征的正交多样性正则。"""
+    """部件空间注意力图的正交多样性正则（鼓励不同 Query 关注不同空间区域）。"""
 
     @staticmethod
     def _off_diag_ms(x: torch.Tensor) -> torch.Tensor:
@@ -241,10 +241,8 @@ class PartDiversityLoss(nn.Module):
         off_diag = gram * (1.0 - eye)
         return (off_diag.pow(2).sum(dim=(1, 2)) / max(1, m * (m - 1))).mean()
 
-    def forward(self, attn_weights: torch.Tensor, part_feats: torch.Tensor) -> torch.Tensor:
-        div_attn = self._off_diag_ms(attn_weights.float().mean(dim=1))
-        div_feat = self._off_diag_ms(part_feats)
-        return 0.5 * (div_attn + div_feat)
+    def forward(self, attn_weights: torch.Tensor) -> torch.Tensor:
+        return self._off_diag_ms(attn_weights.float().mean(dim=1))
 
 
 class SubCenterCosFaceLoss(nn.Module):
@@ -295,8 +293,12 @@ class PrototypeSeparationLoss(nn.Module):
             sim_t = torch.matmul(txt_norm, txt_norm.t())
             clean_lbls = [str(lbl).strip().lower() for lbl in labels]
             n_b = len(clean_lbls)
+            valid_flags = [lbl not in ("negative", "nonobject") for lbl in clean_lbls]
             diff_mask = torch.tensor(
-                [[clean_lbls[i] != clean_lbls[j] for j in range(n_b)] for i in range(n_b)],
+                [
+                    [valid_flags[i] and valid_flags[j] and clean_lbls[i] != clean_lbls[j] for j in range(n_b)]
+                    for i in range(n_b)
+                ],
                 device=sim_t.device,
                 dtype=torch.bool,
             )
@@ -379,12 +381,8 @@ class DualTowerCompositeLoss(nn.Module):
                 loss_dict["consistency"] = cons_loss
                 total_loss = total_loss + self.consistency_lambda * cons_loss
 
-            if (
-                self.diversity_lambda > 0.0
-                and aux.get("attn_weights") is not None
-                and aux.get("part_feats") is not None
-            ):
-                div_loss = self.part_diversity_loss(aux["attn_weights"], aux["part_feats"])
+            if self.diversity_lambda > 0.0 and aux.get("attn_weights") is not None:
+                div_loss = self.part_diversity_loss(aux["attn_weights"])
                 loss_dict["part_diversity"] = div_loss
                 total_loss = total_loss + self.diversity_lambda * div_loss
 

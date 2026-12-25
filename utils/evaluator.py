@@ -151,134 +151,138 @@ class Evaluator:
         cached_proto: Optional[torch.Tensor] = None
     ) -> Tuple[Dict[str, float], Optional[torch.Tensor]]:
         eval_mod = self.model
+        prev_modes = {m: m.training for m in eval_mod.modules()}
         eval_mod.eval()
+        try:
+            proto = cached_proto
+            if self.eval_cfg.zeroshot and self.taxonomy.cnames and proto is None:
+                proto = self._class_prototypes(self.device)
 
-        proto = cached_proto
-        if self.eval_cfg.zeroshot and self.taxonomy.cnames and proto is None:
-            proto = self._class_prototypes(self.device)
+            alias_to_idx = self.taxonomy.alias_to_idx
+            y_true_list: List[int] = []
+            y_pred_list: List[int] = []
+            sub_pred_list: List[int] = []
 
-        alias_to_idx = self.taxonomy.alias_to_idx
-        y_true_list: List[int] = []
-        y_pred_list: List[int] = []
-        sub_pred_list: List[int] = []
+            metric_head = getattr(eval_mod, "metric_head", None)
+            use_subcenter = bool(
+                metric_head is not None and metric_head.num_classes == len(self.taxonomy.cnames)
+            )
 
-        metric_head = getattr(eval_mod, "metric_head", None)
-        use_subcenter = bool(
-            metric_head is not None and metric_head.num_classes == len(self.taxonomy.cnames)
-        )
+            retrieval_imgs = []
+            retrieval_txts = []
+            collected_retrieval = 0
+            total_val_loss = 0.0
+            val_batches = 0
+            total_cls_loss = 0.0
+            cls_samples = 0
+            total_sub_loss = 0.0
+            sub_samples = 0
 
-        retrieval_imgs = []
-        retrieval_txts = []
-        collected_retrieval = 0
-        total_val_loss = 0.0
-        val_batches = 0
-        total_cls_loss = 0.0
-        cls_samples = 0
-        total_sub_loss = 0.0
-        sub_samples = 0
+            with self.autocast_ctx:
+                for batch in progress(dataloader, desc=desc, leave=True):
+                    images = batch["image"].to(self.device)
+                    txt_tok = eval_mod.tokenize_text(batch["text"])
+                    txt_tok = {k: v.to(self.device) for k, v in txt_tok.items()}
 
-        with self.autocast_ctx:
-            for batch in progress(dataloader, desc=desc, leave=True):
-                images = batch["image"].to(self.device)
-                txt_tok = eval_mod.tokenize_text(batch["text"])
-                txt_tok = {k: v.to(self.device) for k, v in txt_tok.items()}
+                    ie, te = eval_mod.get_embeddings(images={"pixel_values": images}, texts=txt_tok)
+                    ie_norm = F.normalize(ie.float(), dim=-1)
+                    te_norm = F.normalize(te.float(), dim=-1)
 
-                ie, te = eval_mod.get_embeddings(images={"pixel_values": images}, texts=txt_tok)
-                ie_norm = F.normalize(ie.float(), dim=-1)
-                te_norm = F.normalize(te.float(), dim=-1)
+                    batch_loss = eval_mod.loss_fn(ie, te, labels=None)
+                    total_val_loss += batch_loss.detach().float().item()
+                    val_batches += 1
 
-                batch_loss = eval_mod.loss_fn(ie, te, labels=None)
-                total_val_loss += batch_loss.detach().float().item()
-                val_batches += 1
+                    batch_targets = [alias_to_idx.get(lbl, -1) for lbl in batch["label"]]
+                    target_t = torch.tensor(batch_targets, device=ie_norm.device, dtype=torch.long)
 
-                batch_targets = [alias_to_idx.get(lbl, -1) for lbl in batch["label"]]
-                target_t = torch.tensor(batch_targets, device=ie_norm.device, dtype=torch.long)
+                    if proto is not None:
+                        logits = ie_norm @ proto.t()  # [B, C]
+                        preds = logits.argmax(dim=-1).cpu().numpy().tolist()
+                        y_pred_list.extend(preds)
+                        y_true_list.extend(batch_targets)       # 兼容负样本 -1
 
-                if proto is not None:
-                    logits = ie_norm @ proto.t()  # [B, C]
-                    preds = logits.argmax(dim=-1).cpu().numpy().tolist()
-                    y_pred_list.extend(preds)
-                    y_true_list.extend(batch_targets)       # 兼容负样本 -1
+                        cls_sum, cls_cnt = self._compute_class_loss_sum(eval_mod, logits, target_t)
+                        total_cls_loss += cls_sum
+                        cls_samples += cls_cnt
+                    elif use_subcenter:
+                        y_true_list.extend(batch_targets)
 
-                    cls_sum, cls_cnt = self._compute_class_loss_sum(eval_mod, logits, target_t)
-                    total_cls_loss += cls_sum
-                    cls_samples += cls_cnt
-                elif use_subcenter:
-                    y_true_list.extend(batch_targets)
+                    if use_subcenter:
+                        sub_logits = metric_head.infer_logits(ie_norm)
+                        sub_pred_list.extend(sub_logits.argmax(dim=-1).cpu().numpy().tolist())
+                        valid_sub = target_t >= 0
+                        if valid_sub.any():
+                            total_sub_loss += F.cross_entropy(
+                                metric_head.scale * sub_logits[valid_sub].float(),
+                                target_t[valid_sub],
+                                reduction="sum",
+                            ).item()
+                            sub_samples += int(valid_sub.sum().item())
 
-                if use_subcenter:
-                    sub_logits = metric_head.infer_logits(ie_norm)
-                    sub_pred_list.extend(sub_logits.argmax(dim=-1).cpu().numpy().tolist())
-                    valid_sub = target_t >= 0
-                    if valid_sub.any():
-                        total_sub_loss += F.cross_entropy(
-                            metric_head.scale * sub_logits[valid_sub].float(),
-                            target_t[valid_sub],
-                            reduction="sum",
-                        ).item()
-                        sub_samples += int(valid_sub.sum().item())
+                    if collected_retrieval < self.max_retrieval_samples:
+                        valid_mask = [
+                            lbl not in ("negative", "nonobject") and bool(txt.strip())
+                            for lbl, txt in zip( batch["label"], batch["text"] )
+                        ]
+                        if any(valid_mask):
+                            mask_t = torch.tensor(valid_mask, device=ie_norm.device, dtype=torch.bool)
+                            valid_ie = ie_norm[mask_t]
+                            valid_te = te_norm[mask_t]
+                            remain = self.max_retrieval_samples - collected_retrieval
+                            retrieval_imgs.append(valid_ie[:remain].cpu())
+                            retrieval_txts.append(valid_te[:remain].cpu())
+                            collected_retrieval += min(len(valid_ie), remain)
 
-                if collected_retrieval < self.max_retrieval_samples:
-                    valid_mask = [
-                        lbl not in ("negative", "nonobject") and bool(txt.strip())
-                        for lbl, txt in zip( batch["label"], batch["text"] )
-                    ]
-                    if any(valid_mask):
-                        mask_t = torch.tensor(valid_mask, device=ie_norm.device, dtype=torch.bool)
-                        valid_ie = ie_norm[mask_t]
-                        valid_te = te_norm[mask_t]
-                        remain = self.max_retrieval_samples - collected_retrieval
-                        retrieval_imgs.append(valid_ie[:remain].cpu())
-                        retrieval_txts.append(valid_te[:remain].cpu())
-                        collected_retrieval += min(len(valid_ie), remain)
+            prefer_sub = use_subcenter and self.eval_cfg.save_metric == "subcenter_f1"
+            self.y_true = y_true_list
+            self.y_pred = sub_pred_list if prefer_sub else y_pred_list
+            metrics: Dict[str, float] = {}
+            metrics["val_instance_loss"] = round(total_val_loss / max(1, val_batches), 4)
+            if cls_samples > 0:
+                metrics["val_class_loss"] = round(total_cls_loss / cls_samples, 4)
+            if sub_samples > 0:
+                metrics["val_subcenter_loss"] = round(total_sub_loss / sub_samples, 4)
 
-        prefer_sub = use_subcenter and self.eval_cfg.save_metric == "subcenter_f1"
-        self.y_true = y_true_list
-        self.y_pred = sub_pred_list if prefer_sub else y_pred_list
-        metrics: Dict[str, float] = {}
-        metrics["val_instance_loss"] = round(total_val_loss / max(1, val_batches), 4)
-        if cls_samples > 0:
-            metrics["val_class_loss"] = round(total_cls_loss / cls_samples, 4)
-        if sub_samples > 0:
-            metrics["val_subcenter_loss"] = round(total_sub_loss / sub_samples, 4)
+            # 计算零样本分类宏平均与混淆矩阵 (纯标量计算，内存消耗忽略不计)
+            if y_true_list:
+                y_true = np.array(y_true_list, dtype=np.int32)
+                pos_labels = self.taxonomy.pos_indices
+                pos_cnames = self.taxonomy.pos_cnames
+                pos_mask = np.isin(y_true, pos_labels)
 
-        # 计算零样本分类宏平均与混淆矩阵 (纯标量计算，内存消耗忽略不计)
-        if y_true_list:
-            y_true = np.array(y_true_list, dtype=np.int32)
-            pos_labels = self.taxonomy.pos_indices
-            pos_cnames = self.taxonomy.pos_cnames
-            pos_mask = np.isin(y_true, pos_labels)
+                if y_pred_list:
+                    y_pred = np.array(y_pred_list, dtype=np.int32)
+                    metrics["zeroshot_f1"] = float(f1_score(
+                        y_true, y_pred, labels=pos_labels, average="macro", zero_division=0
+                    ))
+                    if pos_mask.any():
+                        metrics["zeroshot_acc"] = float(accuracy_score(y_true[pos_mask], y_pred[pos_mask]))
 
-            if y_pred_list:
-                y_pred = np.array(y_pred_list, dtype=np.int32)
-                metrics["zeroshot_f1"] = float(f1_score(
-                    y_true, y_pred, labels=pos_labels, average="macro", zero_division=0
-                ))
-                if pos_mask.any():
-                    metrics["zeroshot_acc"] = float(accuracy_score(y_true[pos_mask], y_pred[pos_mask]))
+                if use_subcenter and sub_pred_list:
+                    sub_pred = np.array(sub_pred_list, dtype=np.int32)
+                    metrics["subcenter_f1"] = float(f1_score(
+                        y_true, sub_pred, labels=pos_labels, average="macro", zero_division=0
+                    ))
+                    if pos_mask.any():
+                        metrics["subcenter_acc"] = float(accuracy_score(y_true[pos_mask], sub_pred[pos_mask]))
 
-            if use_subcenter and sub_pred_list:
-                sub_pred = np.array(sub_pred_list, dtype=np.int32)
-                metrics["subcenter_f1"] = float(f1_score(
-                    y_true, sub_pred, labels=pos_labels, average="macro", zero_division=0
-                ))
-                if pos_mask.any():
-                    metrics["subcenter_acc"] = float(accuracy_score(y_true[pos_mask], sub_pred[pos_mask]))
+                cm_pred = sub_pred if prefer_sub else (y_pred if y_pred_list else None)
+                if cm_pred is not None:
+                    cm = confusion_matrix(y_true, cm_pred, labels=pos_labels)
+                    true_pos_counts = np.array([(y_true == idx).sum() for idx in pos_labels], dtype=np.int64)
+                    self.last_confusion = (cm, pos_cnames, true_pos_counts)
 
-            cm_pred = sub_pred if prefer_sub else (y_pred if y_pred_list else None)
-            if cm_pred is not None:
-                cm = confusion_matrix(y_true, cm_pred, labels=pos_labels)
-                true_pos_counts = np.array([(y_true == idx).sum() for idx in pos_labels], dtype=np.int64)
-                self.last_confusion = (cm, pos_cnames, true_pos_counts)
+            # 分块计算跨模态检索指标
+            if retrieval_imgs:
+                r_img = torch.cat(retrieval_imgs, dim=0).to(self.device)
+                r_txt = torch.cat(retrieval_txts, dim=0).to(self.device)
+                metrics.update(self._chunked_recall(r_img, r_txt, prefix="i2t"))
+                metrics.update(self._chunked_recall(r_txt, r_img, prefix="t2i"))
 
-        # 分块计算跨模态检索指标
-        if retrieval_imgs:
-            r_img = torch.cat(retrieval_imgs, dim=0).to(self.device)
-            r_txt = torch.cat(retrieval_txts, dim=0).to(self.device)
-            metrics.update(self._chunked_recall(r_img, r_txt, prefix="i2t"))
-            metrics.update(self._chunked_recall(r_txt, r_img, prefix="t2i"))
-
-        return metrics, proto
+            return metrics, proto
+        finally:
+            for m, mode in prev_modes.items():
+                m.train(mode)
 
     @staticmethod
     def save_confusion_png(
